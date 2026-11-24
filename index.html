@@ -7,7 +7,7 @@
 <body>
 
 <input type="file" id="video-file" accept="video/*">
-<input type="file" id="tsv-file" accept=".tsv,.txt,text/tab-separated-values">
+<input type="file" id="tsv-file" accept=".tsv,.txt,.gz,text/tab-separated-values,application/gzip,application/x-gzip">
 Coordinate scale factor (e.g. 5 = file values are in micrometers, 5&micro;m per pixel):
 <input type="number" id="scale-factor" value="1" min="1" step="any" title="See the status line for the applied correction (1 / factor)"><br>
 <span id="status"></span><br>
@@ -242,10 +242,30 @@ document.addEventListener("keydown", function (e) {
 document.getElementById("tsv-file").addEventListener("change", function (e) {
     var file = e.target.files[0];
     if (!file) return;
-    var reader = new FileReader();
-    reader.onload = function () {
-        boxesByFrame.clear();
-        var lines = String(reader.result).split(/\r?\n/);
+
+    file.arrayBuffer().then(function (buffer) {
+        var bytes = new Uint8Array(buffer);
+        if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+            // gzip file (magic bytes 1f 8b): decompress and parse the result
+            statusEl.textContent = "TSV: " + file.name + " (decompressing...)";
+            new Response(new Blob([bytes]).stream()
+                .pipeThrough(new DecompressionStream("gzip"))).text()
+                .then(function (text) { parseTsvText(file, text); })
+                .catch(function (err) {
+                    statusEl.textContent = "TSV: " + file.name + " - decompression error: " + err;
+                });
+            return;
+        }
+        parseTsvText(file, new TextDecoder("utf-8").decode(buffer));
+    }).catch(function (err) {
+        statusEl.textContent = "Error reading " + file.name + ": " + err;
+    });
+});
+
+function parseTsvText(file, text) {
+    boxesByFrame.clear();
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // strip UTF-8 BOM
+    var lines = text.split(/\r?\n/);
 
         // Resolve column positions from the header row by name, so that any
         // extra columns (e.g. x and y) can be present and are simply ignored.
@@ -309,9 +329,7 @@ document.getElementById("tsv-file").addEventListener("change", function (e) {
             " (no header found, used first 5 columns)") +
             " - " + counts.boxes + " boxes across " + counts.frames + " frames";
         updateStatus();
-    };
-    reader.readAsText(file);
-});
+}
 
 // ----- Rendering: video + boxes in the same canvas, same scaling -----
 function draw() {
