@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Video Bounding Box Overlay</title>
+</head>
+<body>
+
+<input type="file" id="video-file" accept="video/*">
+<input type="file" id="tsv-file" accept=".tsv,.txt,text/tab-separated-values">
+Coordinate scale factor (e.g. 5 = file values are in micrometers, 5&micro;m per pixel):
+<input type="number" id="scale-factor" value="1" min="1" step="any" title="See the status line for the applied correction (1 / factor)"><br>
+<span id="status"></span><br>
+
+<!-- The video element is kept offscreen and only used as the (streaming) source.
+     Everything is rendered into the canvas below, so the video and the overlay
+     always share the exact same scaling and can never be misaligned. -->
+<video id="video" muted autoplay loop playsinline
+       style="position:absolute; top:-10000px; left:-10000px;"></video>
+<canvas id="stage">Your browser does not support HTML5 canvas.</canvas>
+<div id="controls">
+    <button id="btn-play" type="button">Play</button>
+    <button id="btn-prev" type="button">&#9664; frame</button>
+    <button id="btn-next" type="button">frame &#9654;</button>
+    <input type="range" id="seek" min="0" max="100" step="any" value="0">
+    <span id="time-label"></span>
+</div>
+
+<script>
+"use strict";
+
+var FPS = 20; // hardcoded framerate for the prototype
+
+var video = document.getElementById("video");
+var canvas = document.getElementById("stage");
+var ctx = canvas.getContext("2d");
+var scaleFactorEl = document.getElementById("scale-factor");
+
+// File coordinates are multiplied by this before drawing. A factor of 5 means
+// the values are 5x the pixel values, so the correction is 1/5. Default 1.
+function appliedFactor() {
+    var v = parseFloat(scaleFactorEl.value);
+    return (isFinite(v) && v > 0) ? (1 / v) : 1;
+}
+var statusEl = document.getElementById("status");
+
+// Map from frame number -> array of boxes {x, y, x1, y1} (native video pixels)
+var boxesByFrame = new Map();
+// Frame whose boxes are shown in the overlay while the video is paused.
+// While playing, the overlay follows video.currentTime instead.
+var overlayFrame = 0;
+
+// Size the canvas to fit the window while preserving the video's aspect ratio.
+// The canvas is the ONLY thing that is displayed. Native video pixels are
+// mapped to canvas pixels with the scale factors used in draw()
+// (canvas.width / video.videoWidth etc.), which is exactly what drawImage uses.
+function fitCanvas() {
+    if (!video.videoWidth || !video.videoHeight) return;
+    var maxW = window.innerWidth || document.documentElement.clientWidth;
+    var maxH = window.innerHeight || document.documentElement.clientHeight;
+    // The canvas sits below the file buttons and status text, so only the
+    // viewport height below the canvas is actually available.
+    maxH -= canvas.getBoundingClientRect().top + 8; // 8px margin
+    var scale = Math.min(1, maxW / video.videoWidth, Math.max(1, maxH) / video.videoHeight);
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    updateStatus();
+}
+window.addEventListener("resize", fitCanvas);
+
+function updateStatus() {
+    var fac = appliedFactor();
+    var text = "Native video: " + video.videoWidth + "x" + video.videoHeight +
+               " | on-screen: " + canvas.width + "x" + canvas.height +
+               " (scale " + (canvas.width / video.videoWidth).toFixed(3) + "x" +
+               (canvas.height / video.videoHeight).toFixed(3) + ")";
+    if (boxesByFrame.size) {
+        var total = 0;
+        boxesByFrame.forEach(function (b) { total += b.length; });
+        text += " | " + total + " boxes across " + boxesByFrame.size + " frames";
+    }
+    text += " | coords x" + fac.toFixed(3) + " (1/" + parseFloat(scaleFactorEl.value) + ")";
+    statusEl.textContent = text;
+}
+
+// Reparse nothing: the factor is applied at draw time, so just refresh the
+// overlay and the status line.
+scaleFactorEl.addEventListener("input", function () {
+    updateStatus();
+});
+
+// ----- Video loading (streamed via blob URL, not loaded fully into memory) -----
+document.getElementById("video-file").addEventListener("change", function (e) {
+    var file = e.target.files[0];
+    if (!file) return;
+    if (video.src) URL.revokeObjectURL(video.src);
+    boxesByFrame.clear();
+    var url = URL.createObjectURL(file);
+    video.src = url;
+    video.load();
+    video.play().catch(function () {});
+    statusEl.textContent = "Video: " + file.name + " (loading...)";
+});
+video.addEventListener("loadedmetadata", fitCanvas);
+video.addEventListener("error", function () {
+    statusEl.textContent = "Error loading video: " + video.error;
+});
+
+// Click canvas to play/pause
+canvas.addEventListener("click", function () {
+    if (video.paused) { video.play().catch(function () {}); }
+    else { video.pause(); }
+});
+
+// ----- Video controls -----
+var btnPlay = document.getElementById("btn-play");
+var btnPrev = document.getElementById("btn-prev");
+var btnNext = document.getElementById("btn-next");
+var seek = document.getElementById("seek");
+var timeLabel = document.getElementById("time-label");
+
+function fmtTime(t) {
+    if (!isFinite(t)) t = 0;
+    t = Math.max(0, Math.round(t));
+    return Math.floor(t / 60) + ":" + (t % 60 < 10 ? "0" : "") + (t % 60);
+}
+
+// Same frame indexed as used to look up boxes (see draw())
+function currentFrame() {
+    return Math.round(video.currentTime * FPS + 1e-4);
+}
+
+function gotoFrame(f) {
+    video.pause();
+    var maxF = isFinite(video.duration) ? Math.floor(video.duration * FPS) : Infinity;
+    f = Math.max(0, Math.min(f, maxF));
+    overlayFrame = f;
+    video.currentTime = f / FPS;
+}
+
+video.addEventListener("durationchange", function () {
+    if (isFinite(video.duration)) seek.max = video.duration;
+});
+video.addEventListener("timeupdate", function () {
+    if (video.duration > 0) seek.value = video.currentTime;
+    timeLabel.textContent = "Frame " + currentFrame() + "  " +
+                            fmtTime(video.currentTime) + " / " + fmtTime(video.duration);
+});
+video.addEventListener("play", function () { btnPlay.textContent = "Pause"; });
+video.addEventListener("pause", function () { btnPlay.textContent = "Play"; });
+
+btnPlay.addEventListener("click", function () {
+    if (video.paused) { video.play().catch(function () {}); }
+    else { video.pause(); }
+});
+btnPrev.addEventListener("click", function () { gotoFrame(currentFrame() - 1); });
+btnNext.addEventListener("click", function () { gotoFrame(currentFrame() + 1); });
+seek.addEventListener("input", function () {
+    video.currentTime = parseFloat(seek.value);
+    overlayFrame = Math.round(parseFloat(seek.value) * FPS + 1e-4);
+});
+// Arrow keys step one frame at a time while paused
+document.addEventListener("keydown", function (e) {
+    if (video.paused && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        e.preventDefault();
+        gotoFrame(currentFrame() + (e.key === "ArrowRight" ? 1 : -1));
+    }
+});
+
+// ----- TSV loading -----
+document.getElementById("tsv-file").addEventListener("change", function (e) {
+    var file = e.target.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+        boxesByFrame.clear();
+        var lines = String(reader.result).split(/\r?\n/);
+
+        // Resolve column positions from the header row by name, so that any
+        // extra columns (e.g. x and y) can be present and are simply ignored.
+        var header = null;
+        var col = { frame: 0, y0: 1, x0: 2, y1: 3, x1: 4 }; // fallback assumption
+        for (var i = 0; i < lines.length && header === null; i++) {
+            var t = lines[i].split("\t");
+            if (t.length < 2) continue;
+            var idx = {};
+            for (var c = 0; c < t.length; c++) idx[t[c].trim().toLowerCase()] = c;
+            if (idx["frame"] !== undefined &&
+                idx["bbox-0"] !== undefined &&
+                idx["bbox-3"] !== undefined) {
+                col = {
+                    frame: idx["frame"],
+                    y0: idx["bbox-0"], // start row (y)
+                    x0: idx["bbox-1"], // start col (x)
+                    y1: idx["bbox-2"], // end row (y)
+                    x1: idx["bbox-3"]  // end col (x)
+                };
+                header = i;
+            }
+        }
+        var counts = { frames: 0, boxes: 0 };
+        var start = (header !== null) ? header + 1 : 0;
+        for (var r = start; r < lines.length; r++) {
+            var line = lines[r].trim();
+            if (line === "") continue;
+            var t = line.split("\t");
+            if (t.length <= Math.max(col.frame, col.x0, col.y0, col.x1, col.y1)) continue;
+
+            var frame = parseFloat(t[col.frame]);
+            if (!isFinite(frame)) continue;
+
+            var y0 = parseFloat(t[col.y0]);
+            var x0 = parseFloat(t[col.x0]);
+            var y1 = parseFloat(t[col.y1]);
+            var x1 = parseFloat(t[col.x1]);
+            if (!isFinite(y0) || !isFinite(x0) || !isFinite(y1) || !isFinite(x1)) continue;
+
+            // Normalize so the box always has a positive size
+            if (x1 < x0) { var tmp = x0; x0 = x1; x1 = tmp; }
+            if (y1 < y0) { var tmp2 = y0; y0 = y1; y1 = tmp2; }
+
+            var box = { x: x0, y: y0, x1: x1, y1: y1 };
+            if (!boxesByFrame.has(frame)) {
+                boxesByFrame.set(frame, [box]);
+                counts.frames++;
+            } else {
+                boxesByFrame.get(frame).push(box);
+            }
+            counts.boxes++;
+        }
+        if (header === null && counts.frames === 0) {
+            statusEl.textContent = "TSV: " + file.name + " - no data parsed, " +
+                "no header row with 'frame' and 'bbox-N' columns was found.";
+            return;
+        }
+        statusEl.textContent = (header !== null ? "TSV: " + file.name +
+            " (header row " + (header + 1) + ")" : "TSV: " + file.name +
+            " (no header found, used first 5 columns)") +
+            " - " + counts.boxes + " boxes across " + counts.frames + " frames";
+        updateStatus();
+    };
+    reader.readAsText(file);
+});
+
+// ----- Rendering: video + boxes in the same canvas, same scaling -----
+function draw() {
+    if (video.readyState >= 2 && canvas.width > 0) {
+        // While paused, show the exact frame we stepped/searched to. This keeps
+        // the overlay stable during seeks, where video.currentTime can jitter.
+        // While playing, follow currentTime and remember it in overlayFrame so
+        // stepping right after pausing starts from the right place.
+        var cur;
+        if (video.paused) {
+            cur = overlayFrame;
+        } else {
+            cur = Math.round(video.currentTime * FPS + 1e-4);
+            overlayFrame = cur;
+        }
+
+        // Repaint the whole canvas every animation frame, always in this
+        // order: clear, then video image, then boxes. Clearing AFTER drawing
+        // (or only on frame changes) would blank the picture for a frame and
+        // cause visible blinking.
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        var boxes = boxesByFrame.get(cur);
+        if (boxes && video.videoWidth > 0) {
+            // Same transform drawImage used: screen = native * (canvas/native)
+            var sx = canvas.width / video.videoWidth;
+            var sy = canvas.height / video.videoHeight;
+            // Correct for coordinates given in e.g. micrometers
+            var corr = appliedFactor();
+            ctx.strokeStyle = "#00ff00";
+            ctx.lineWidth = Math.max(1, Math.round(sx * 2));
+            for (var i = 0; i < boxes.length; i++) {
+                var b = boxes[i];
+                ctx.strokeRect(b.x * corr * sx, b.y * corr * sy,
+                               (b.x1 - b.x) * corr * sx, (b.y1 - b.y) * corr * sy);
+            }
+        }
+    }
+    requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+
+</body>
+</html>
