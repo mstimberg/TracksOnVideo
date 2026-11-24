@@ -17,7 +17,12 @@ Coordinate scale factor (e.g. 5 = file values are in micrometers, 5&micro;m per 
      always share the exact same scaling and can never be misaligned. -->
 <video id="video" muted autoplay loop playsinline
        style="position:absolute; top:-10000px; left:-10000px;"></video>
-<canvas id="stage">Your browser does not support HTML5 canvas.</canvas>
+<!-- The canvas is the only visible display; the layer toggles sit to its
+     right and are rebuilt from the loaded TSV's columns. -->
+<div id="stage-area" style="display:flex;align-items:flex-start;">
+    <canvas id="stage">Your browser does not support HTML5 canvas.</canvas>
+    <div id="layer-panel" style="margin-left:8px;"></div>
+</div>
 <div id="controls">
     <button id="btn-play" type="button">Play</button>
     <button id="btn-prev" type="button">&#9664; frame</button>
@@ -54,6 +59,10 @@ function appliedFactor() {
     return (isFinite(v) && v > 0) ? (1 / v) : 1;
 }
 var statusEl = document.getElementById("status");
+var panelEl = document.getElementById("layer-panel");
+// Per-column show/hide toggles, rebuilt whenever a TSV is loaded. Only columns
+// that exist in the file get a checked, enabled checkbox.
+var overlayChk = {};
 
 // Map from frame number -> array of boxes {x, y, x1, y1} (native video pixels)
 var boxesByFrame = new Map();
@@ -81,7 +90,9 @@ function fitCanvas() {
     // so only the viewport space between them is actually available for it.
     var canvasTop = canvas.getBoundingClientRect().top;
     var controlsH = controlsEl.getBoundingClientRect().height;
+    var panelW = panelEl.getBoundingClientRect().width;
     maxH -= canvasTop + controlsH + 8; // 8px margin
+    maxW -= panelW + 8; // layer toggles sit to the right of the canvas
     var scale = Math.min(1, maxW / video.videoWidth, Math.max(1, maxH) / video.videoHeight);
     canvas.width = Math.round(video.videoWidth * scale);
     canvas.height = Math.round(video.videoHeight * scale);
@@ -408,6 +419,9 @@ function parseTsvText(file, text) {
             }
             counts.boxes++;
         }
+        // (Re)build the layer checkboxes to the right of the canvas; disabled
+        // for columns this file does not have.
+        buildLayerCheckboxes(col);
         if (header === null && counts.frames === 0) {
             statusEl.textContent = "TSV: " + file.name + " - no data parsed, " +
                 "no header row with 'frame' and 'bbox-N' columns was found.";
@@ -418,6 +432,35 @@ function parseTsvText(file, text) {
             " (no header found, used first 5 columns)") +
             " - " + counts.boxes + " boxes across " + counts.frames + " frames";
         updateStatus();
+}
+
+// Build the layer checkboxes from the columns of the loaded TSV. Every column
+// group that exists is checked by default; missing ones are disabled.
+function buildLayerCheckboxes(col) {
+    panelEl.textContent = "";
+    overlayChk = {};
+    var title = document.createElement("div");
+    title.textContent = "Overlay features";
+    panelEl.appendChild(title);
+    var defs = [
+        { key: "bbox",    label: "bounding boxes",            exists: true },
+        { key: "id",      label: "id",                          exists: col.id >= 0 },
+        { key: "conf",    label: "confidence",                 exists: col.conf >= 0 },
+        { key: "xy",      label: "center",                     exists: col.px >= 0 && col.py >= 0 },
+        { key: "ellipse", label: "ellipse",                     exists: col.angle >= 0 && col.len >= 0 && col.hgt >= 0 }
+    ];
+    for (var i = 0; i < defs.length; i++) {
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = defs[i].exists; // existing columns are on by default
+        cb.disabled = !defs[i].exists;
+        var label = document.createElement("label");
+        label.appendChild(cb);
+        label.appendChild(document.createTextNode(" " + defs[i].label));
+        panelEl.appendChild(label);
+        panelEl.appendChild(document.createElement("br"));
+        overlayChk[defs[i].key] = cb;
+    }
 }
 
 // ----- Rendering: video + boxes in the same canvas, same scaling -----
@@ -475,15 +518,18 @@ function draw() {
             ctx.lineWidth = 2 / s; // ~2px on screen, at any zoom level
             for (var i = 0; i < boxes.length; i++) {
                 var b = boxes[i];
-                ctx.strokeRect(b.x * corr, b.y * corr,
-                               (b.x1 - b.x) * corr, (b.y1 - b.y) * corr);
+                if (overlayChk.bbox && overlayChk.bbox.checked) {
+                    ctx.strokeRect(b.x * corr, b.y * corr,
+                                   (b.x1 - b.x) * corr, (b.y1 - b.y) * corr);
+                }
 
                 // Ellipse from optional angle/length/width columns (angle in
                 // radians), centered on the bounding box; length/width are
                 // corrected like the box coordinates. The angle is interpreted
                 // relative to the image vertical (row axis). The major axis
                 // (length) is drawn along angle + PI/2.
-                if (b.angle !== undefined && b.len !== undefined && b.hgt !== undefined &&
+                if (overlayChk.ellipse && overlayChk.ellipse.checked &&
+                    b.angle !== undefined && b.len !== undefined && b.hgt !== undefined &&
                     b.len > 0 && b.hgt > 0) {
                     ctx.beginPath();
                     ctx.ellipse((b.x + b.x1) / 2 * corr, (b.y + b.y1) / 2 * corr,
@@ -494,7 +540,8 @@ function draw() {
 
                 // Optional dot at the x/y column position (yellowish, the
                 // complement of the dark blue overlay), constant size on screen.
-                if (b.px !== undefined && b.py !== undefined) {
+                if (overlayChk.xy && overlayChk.xy.checked &&
+                    b.px !== undefined && b.py !== undefined) {
                     ctx.fillStyle = "#ffcc00";
                     ctx.beginPath();
                     ctx.arc(b.px * corr, b.py * corr, 3 / s, 0, 2 * Math.PI);
@@ -506,14 +553,14 @@ function draw() {
                 // Font size divided by s keeps the text at a constant size on
                 // screen at any zoom level.
                 var fs = 18 / s;
-                if (b.id !== undefined) {
+                if (overlayChk.id && overlayChk.id.checked && b.id !== undefined) {
                     ctx.fillStyle = "#0033cc";
                     ctx.font = fs + "px sans-serif";
                     ctx.textAlign = "left";
                     ctx.textBaseline = "bottom";
                     ctx.fillText(String(Math.round(b.id)), b.x1 * corr, b.y * corr);
                 }
-                if (b.conf !== undefined) {
+                if (overlayChk.conf && overlayChk.conf.checked && b.conf !== undefined) {
                     ctx.fillStyle = "#0033cc";
                     ctx.font = fs + "px sans-serif";
                     ctx.textAlign = "left";
