@@ -50,6 +50,10 @@ var boxesByFrame = new Map();
 // While playing, the overlay follows video.currentTime instead.
 var overlayFrame = 0;
 
+// Zoom/pan view state. Rendering uses: screen = native * (baseScale * zoom) + pan
+var baseScale = 1;
+var view = { zoom: 1, panX: 0, panY: 0 };
+
 // Size the canvas to fit the window while preserving the video's aspect ratio.
 // The canvas is the ONLY thing that is displayed. Native video pixels are
 // mapped to canvas pixels with the scale factors used in draw()
@@ -58,12 +62,15 @@ function fitCanvas() {
     if (!video.videoWidth || !video.videoHeight) return;
     var maxW = window.innerWidth || document.documentElement.clientWidth;
     var maxH = window.innerHeight || document.documentElement.clientHeight;
-    // The canvas sits below the file buttons and status text, so only the
-    // viewport height below the canvas is actually available.
-    maxH -= canvas.getBoundingClientRect().top + 8; // 8px margin
+    // The canvas sits between the header above and the video controls below,
+    // so only the viewport space between them is actually available for it.
+    var canvasTop = canvas.getBoundingClientRect().top;
+    var controlsH = controlsEl.getBoundingClientRect().height;
+    maxH -= canvasTop + controlsH + 8; // 8px margin
     var scale = Math.min(1, maxW / video.videoWidth, Math.max(1, maxH) / video.videoHeight);
     canvas.width = Math.round(video.videoWidth * scale);
     canvas.height = Math.round(video.videoHeight * scale);
+    baseScale = scale; // zoom is relative to this base "fit whole video" scale
     updateStatus();
 }
 window.addEventListener("resize", fitCanvas);
@@ -79,7 +86,9 @@ function updateStatus() {
         boxesByFrame.forEach(function (b) { total += b.length; });
         text += " | " + total + " boxes across " + boxesByFrame.size + " frames";
     }
-    text += " | coords x" + fac.toFixed(3) + " (1/" + parseFloat(scaleFactorEl.value) + ")";
+    text += " | coords x" + fac.toFixed(3) + " (1/" + parseFloat(scaleFactorEl.value) + ")" +
+            " | zoom " + view.zoom.toFixed(2) + "x, pan (" +
+            Math.round(view.panX) + "," + Math.round(view.panY) + ")";
     statusEl.textContent = text;
 }
 
@@ -95,6 +104,9 @@ document.getElementById("video-file").addEventListener("change", function (e) {
     if (!file) return;
     if (video.src) URL.revokeObjectURL(video.src);
     boxesByFrame.clear();
+    view.zoom = 1;
+    view.panX = 0;
+    view.panY = 0;
     var url = URL.createObjectURL(file);
     video.src = url;
     video.load();
@@ -106,13 +118,72 @@ video.addEventListener("error", function () {
     statusEl.textContent = "Error loading video: " + video.error;
 });
 
-// Click canvas to play/pause
-canvas.addEventListener("click", function () {
-    if (video.paused) { video.play().catch(function () {}); }
-    else { video.pause(); }
+// ----- Zoom / pan -----
+// The video image and the box overlay are drawn with the SAME canvas transform
+// (see draw()), so they stay perfectly in sync at any zoom and pan.
+function zoomAt(px, py, factor) {
+    var s = view.zoom * factor;
+    s = Math.max(1, Math.min(50, s)); // zoom in only, minimum is 1x
+    factor = s / view.zoom;
+    // Keep the content under the cursor fixed while zooming
+    view.panX = px - (px - view.panX) * factor;
+    view.panY = py - (py - view.panY) * factor;
+    view.zoom = s;
+    updateStatus();
+}
+
+var pointerDown = false;
+var dragging = false;
+var lastX = 0, lastY = 0;
+var startedAt = 0;
+
+canvas.addEventListener("pointerdown", function (e) {
+    pointerDown = true;
+    dragging = false;
+    lastX = e.offsetX;
+    lastY = e.offsetY;
+    startedAt = Date.now();
+    canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+    if (!pointerDown) return;
+    var dx = e.offsetX - lastX;
+    var dy = e.offsetY - lastY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragging = true;
+    if (dragging) {
+        view.panX += dx;
+        view.panY += dy;
+        lastX = e.offsetX;
+        lastY = e.offsetY;
+    }
+});
+canvas.addEventListener("pointerup", function () {
+    // A click without dragging toggles play/pause
+    if (!dragging && Date.now() - startedAt < 500) {
+        if (video.paused) { video.play().catch(function () {}); }
+        else { video.pause(); }
+    }
+    pointerDown = false;
+    dragging = false;
+    updateStatus();
+});
+
+// Mouse wheel / trackpad pinch: zoom around the cursor position
+canvas.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * 0.0015));
+}, { passive: false });
+
+// Double click resets the view
+canvas.addEventListener("dblclick", function () {
+    view.zoom = 1;
+    view.panX = 0;
+    view.panY = 0;
+    updateStatus();
 });
 
 // ----- Video controls -----
+var controlsEl = document.getElementById("controls");
 var btnPlay = document.getElementById("btn-play");
 var btnPrev = document.getElementById("btn-prev");
 var btnNext = document.getElementById("btn-next");
@@ -261,22 +332,26 @@ function draw() {
         // order: clear, then video image, then boxes. Clearing AFTER drawing
         // (or only on frame changes) would blank the picture for a frame and
         // cause visible blinking.
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        // Single zoom/pan transform in video-native pixel space, shared by the
+        // video image and the box overlay so they can never drift apart.
+        var s = baseScale * view.zoom;
+        ctx.setTransform(s, 0, 0, s, view.panX, view.panY);
+
+        ctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
 
         var boxes = boxesByFrame.get(cur);
         if (boxes && video.videoWidth > 0) {
-            // Same transform drawImage used: screen = native * (canvas/native)
-            var sx = canvas.width / video.videoWidth;
-            var sy = canvas.height / video.videoHeight;
-            // Correct for coordinates given in e.g. micrometers
+            // Coordinates corrected for e.g. micrometers (still in native pixels)
             var corr = appliedFactor();
             ctx.strokeStyle = "#00ff00";
-            ctx.lineWidth = Math.max(1, Math.round(sx * 2));
+            ctx.lineWidth = 2 / s; // ~2px on screen, at any zoom level
             for (var i = 0; i < boxes.length; i++) {
                 var b = boxes[i];
-                ctx.strokeRect(b.x * corr * sx, b.y * corr * sy,
-                               (b.x1 - b.x) * corr * sx, (b.y1 - b.y) * corr * sy);
+                ctx.strokeRect(b.x * corr, b.y * corr,
+                               (b.x1 - b.x) * corr, (b.y1 - b.y) * corr);
             }
         }
     }
