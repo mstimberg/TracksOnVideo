@@ -97,6 +97,7 @@ function fitCanvas() {
     canvas.width = Math.round(video.videoWidth * scale);
     canvas.height = Math.round(video.videoHeight * scale);
     baseScale = scale; // zoom is relative to this base "fit whole video" scale
+    clampPan(); // the canvas size changed, so the valid pan range changed too
     updateStatus();
 }
 window.addEventListener("resize", fitCanvas);
@@ -160,6 +161,17 @@ video.addEventListener("error", function () {
 // ----- Zoom / pan -----
 // The video image and the box overlay are drawn with the SAME canvas transform
 // (see draw()), so they stay perfectly in sync at any zoom and pan.
+// The (zoomed) video must keep covering the whole canvas: its edges may never
+// move inside the canvas or the empty background would show around the video.
+// At zoom 1 the video fills the canvas exactly, so no panning is possible.
+function clampPan() {
+    var s = baseScale * view.zoom;
+    var minX = Math.min(0, canvas.width - video.videoWidth * s);
+    var minY = Math.min(0, canvas.height - video.videoHeight * s);
+    view.panX = Math.max(minX, Math.min(0, view.panX));
+    view.panY = Math.max(minY, Math.min(0, view.panY));
+}
+
 function zoomAt(px, py, factor) {
     var s = view.zoom * factor;
     s = Math.max(1, Math.min(50, s)); // zoom in only, minimum is 1x
@@ -168,6 +180,7 @@ function zoomAt(px, py, factor) {
     view.panX = px - (px - view.panX) * factor;
     view.panY = py - (py - view.panY) * factor;
     view.zoom = s;
+    clampPan();
     updateStatus();
 }
 
@@ -192,6 +205,7 @@ canvas.addEventListener("pointermove", function (e) {
     if (dragging) {
         view.panX += dx;
         view.panY += dy;
+        clampPan();
         lastX = e.offsetX;
         lastY = e.offsetY;
     }
@@ -546,7 +560,7 @@ function draw() {
                     ctx.fill();
                 }
 
-                // Optional labels: id (integer) below the top-right corner,
+                // Optional labels: id (integer) above the top-right corner,
                 // conf (two decimals) below the bottom-right corner of the box.
                 // Font size divided by s keeps the text at a constant size on
                 // screen at any zoom level.
