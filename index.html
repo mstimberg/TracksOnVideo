@@ -3,6 +3,12 @@
 <head>
 <meta charset="utf-8">
 <title>Video Bounding Box Overlay</title>
+<style>
+/* The controls row spans the video's width; the seek bar takes the rest. */
+#controls { width:100%; display:flex; align-items:center; gap:8px; }
+#seek { flex:1; min-width:40px; }
+#time-label, #controls label { white-space:nowrap; }
+</style>
 </head>
 <body>
 
@@ -20,26 +26,30 @@ Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):
 <!-- The canvas is the only visible display; the layer toggles sit to its
      right and are rebuilt from the loaded TSV's columns. -->
 <div id="stage-area" style="display:flex;align-items:flex-start;">
-    <canvas id="stage">Your browser does not support HTML5 canvas.</canvas>
+    <div id="video-wrap" style="display:flex;flex-direction:column;">
+        <!-- The controls are hidden until a video is loaded (see the
+             video-file change handler). -->
+        <canvas id="stage">Your browser does not support HTML5 canvas.</canvas>
+        <div id="controls" style="display:none;">
+            <button id="btn-play" type="button">Play</button>
+            <button id="btn-prev" type="button">&#9664; frame</button>
+            <button id="btn-next" type="button">frame &#9654;</button>
+            <input type="range" id="seek" min="0" max="100" step="any" value="0">
+            <span id="time-label"></span>
+            <label>Speed
+                <select id="speed">
+                    <option value="0.1">0.1×</option>
+                    <option value="0.2">0.2×</option>
+                    <option value="0.5">0.5×</option>
+                    <option value="1" selected>1.0×</option>
+                    <option value="2">2.0×</option>
+                    <option value="5">5.0×</option>
+                    <option value="10">10.0×</option>
+                </select>
+            </label>
+        </div>
+    </div>
     <div id="layer-panel" style="margin-left:8px;"></div>
-</div>
-<div id="controls">
-    <button id="btn-play" type="button">Play</button>
-    <button id="btn-prev" type="button">&#9664; frame</button>
-    <button id="btn-next" type="button">frame &#9654;</button>
-    <input type="range" id="seek" min="0" max="100" step="any" value="0">
-    <span id="time-label"></span>
-    <label>Speed
-        <select id="speed">
-            <option value="0.1">0.1×</option>
-            <option value="0.2">0.2×</option>
-            <option value="0.5">0.5×</option>
-            <option value="1" selected>1.0×</option>
-            <option value="2">2.0×</option>
-            <option value="5">5.0×</option>
-            <option value="10">10.0×</option>
-        </select>
-    </label>
 </div>
 
 <script>
@@ -148,6 +158,7 @@ document.getElementById("video-file").addEventListener("change", function (e) {
     var url = URL.createObjectURL(file);
     video.src = url;
     video.load();
+    controlsEl.style.display = "flex"; // the controls row reveals the player
     playing = true;
     syncMode();
     btnPlay.textContent = "Pause";
@@ -295,6 +306,11 @@ function currentFrame() {
     return Math.round(video.currentTime * FPS + 1e-4);
 }
 
+// Total number of frames in the loaded video at the assumed FPS
+function totalFrames() {
+    return isFinite(video.duration) ? Math.floor(video.duration * FPS) : 0;
+}
+
 function gotoFrame(f) {
     setPlaying(false);
     var maxF = isFinite(video.duration) ? Math.floor(video.duration * FPS) : Infinity;
@@ -308,7 +324,7 @@ video.addEventListener("durationchange", function () {
 });
 video.addEventListener("timeupdate", function () {
     if (video.duration > 0) seek.value = video.currentTime;
-    timeLabel.textContent = "Frame " + currentFrame() + "  " +
+    timeLabel.textContent = "Frame " + currentFrame() + " / " + totalFrames() + "  " +
                             fmtTime(video.currentTime) + " / " + fmtTime(video.duration);
 });
 
