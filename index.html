@@ -4,19 +4,79 @@
 <meta charset="utf-8">
 <title>Video Bounding Box Overlay</title>
 <style>
+body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    margin: 16px;
+    color: #222;
+}
+#header {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+#status {
+    display: block;
+    margin-bottom: 12px;
+    font-size: 13px;
+    color: #444;
+}
+#stage-area {
+    display: flex;
+    align-items: flex-start;
+}
+#video-wrap {
+    display: flex;
+    flex-direction: column;
+}
+/* Thin border around the video display */
+#stage {
+    display: block;
+    border: 1px solid #888;
+    background: #000;
+    border-radius: 6px 6px 0 0;
+}
 /* The controls row spans the video's width; the seek bar takes the rest. */
-#controls { width:100%; display:flex; align-items:center; gap:8px; }
-#seek { flex:1; min-width:40px; }
-#time-label, #controls label { white-space:nowrap; }
+#controls {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    box-sizing: border-box;
+    background: #f3f4f6;
+    border: 1px solid #d1d5db;
+    border-top: none;
+    border-radius: 0 0 6px 6px;
+}
+#seek { flex: 1; min-width: 40px; }
+#time-label, #controls label { white-space: nowrap; }
+#time-label { font-variant-numeric: tabular-nums; }
+#controls button { padding: 4px 10px; }
+#controls select { padding: 2px 4px; }
+#layer-panel {
+    margin-left: 12px;
+    padding: 10px 12px;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    background: #fafafa;
+    font-size: 13px;
+}
+#layer-panel:empty { border: none; padding: 0; background: none; }
+#layer-panel div:first-child { font-weight: 600; margin-bottom: 6px; }
+#layer-panel label { display: block; margin: 3px 0; }
 </style>
 </head>
 <body>
 
-<input type="file" id="video-file" accept="video/*">
-<input type="file" id="tsv-file" accept=".tsv,.txt,.gz,text/tab-separated-values,application/gzip,application/x-gzip">
-Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):
-<input type="number" id="scale-factor" value="1" min="1" step="any" title="See the status line for the applied correction (1 / factor)"><br>
-<span id="status"></span><br>
+<div id="header">
+    <input type="file" id="video-file" accept="video/*">
+    <input type="file" id="tsv-file" accept=".tsv,.txt,.gz,text/tab-separated-values,application/gzip,application/x-gzip">
+    <span>Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):</span>
+    <input type="number" id="scale-factor" value="1" min="1" step="any" title="See the status line for the applied correction (1 / factor)">
+</div>
+<div id="status"></div>
 
 <!-- The video element is kept offscreen and only used as the (streaming) source.
      Everything is rendered into the canvas below, so the video and the overlay
@@ -25,8 +85,8 @@ Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):
        style="position:absolute; top:-10000px; left:-10000px;"></video>
 <!-- The canvas is the only visible display; the layer toggles sit to its
      right and are rebuilt from the loaded TSV's columns. -->
-<div id="stage-area" style="display:flex;align-items:flex-start;">
-    <div id="video-wrap" style="display:flex;flex-direction:column;">
+<div id="stage-area" style="display:none;">
+    <div id="video-wrap">
         <!-- The controls are hidden until a video is loaded (see the
              video-file change handler). -->
         <canvas id="stage">Your browser does not support HTML5 canvas.</canvas>
@@ -49,7 +109,7 @@ Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):
             </label>
         </div>
     </div>
-    <div id="layer-panel" style="margin-left:8px;"></div>
+    <div id="layer-panel"></div>
 </div>
 
 <script>
@@ -68,6 +128,7 @@ function appliedFactor() {
 }
 var statusEl = document.getElementById("status");
 var panelEl = document.getElementById("layer-panel");
+var stageArea = document.getElementById("stage-area");
 // Per-column show/hide toggles, rebuilt whenever a TSV is loaded. Only columns
 // that exist in the file get a checked, enabled checkbox.
 var overlayChk = {};
@@ -100,7 +161,7 @@ function fitCanvas() {
     var controlsH = controlsEl.getBoundingClientRect().height;
     var panelW = panelEl.getBoundingClientRect().width;
     maxH -= canvasTop + controlsH + 8; // 8px margin
-    maxW -= panelW + 8; // layer toggles sit to the right of the canvas
+    maxW -= panelW + 16; // toggle panel + margin + canvas border + breathing
     var scale = Math.min(1, maxW / video.videoWidth, Math.max(1, maxH) / video.videoHeight);
     canvas.width = Math.round(video.videoWidth * scale);
     canvas.height = Math.round(video.videoHeight * scale);
@@ -109,8 +170,10 @@ function fitCanvas() {
     updateStatus();
 }
 window.addEventListener("resize", fitCanvas);
+window.addEventListener("resize", fixPlayButtonWidth);
 
 function updateStatus() {
+    if (!video.videoWidth || !video.videoHeight) return; // no playable video yet
     var fac = appliedFactor();
     var text = "Video: " + video.videoWidth + "x" + video.videoHeight +
                " | on-screen " +
@@ -158,6 +221,8 @@ document.getElementById("video-file").addEventListener("change", function (e) {
     video.src = url;
     video.load();
     controlsEl.style.display = "flex"; // the controls row reveals the player
+    stageArea.style.display = "flex"; // no black placeholder before a video is chosen
+    fixPlayButtonWidth(); // measure with the controls visible (offsetWidth)
     FPS = DEFAULT_FPS; // the previous video's fps may differ; re-measure
     fpsSource = "assumed";
     measureFps();
@@ -306,6 +371,16 @@ var lastStepAt = 0;       // wall-clock baseline for the manual time stepping
 var speedEl = document.getElementById("speed");
 
 function currentSpeed() { return parseFloat(speedEl.value) || 1; }
+
+// "Play"/"Pause" differ in width; giving the button the width of its longer
+// label keeps every other element in the control bar in place when toggled.
+function fixPlayButtonWidth() {
+    var orig = btnPlay.textContent;
+    btnPlay.textContent = "Pause"; // the wider of the two labels
+    var w = btnPlay.offsetWidth;
+    btnPlay.textContent = orig;
+    if (w > 0) btnPlay.style.minWidth = w + "px";
+}
 
 // Decide how playback is driven and make the element match: natively via
 // playbackRate for normal speeds, or paused + manual stepping above NATIVE_MAX.
