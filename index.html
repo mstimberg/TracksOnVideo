@@ -8,7 +8,7 @@
 
 <input type="file" id="video-file" accept="video/*">
 <input type="file" id="tsv-file" accept=".tsv,.txt,.gz,text/tab-separated-values,application/gzip,application/x-gzip">
-Coordinate scale factor (e.g. 5 = file values are in micrometers, 5&micro;m per pixel):
+Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):
 <input type="number" id="scale-factor" value="1" min="1" step="any" title="See the status line for the applied correction (1 / factor)"><br>
 <span id="status"></span><br>
 
@@ -103,10 +103,9 @@ window.addEventListener("resize", fitCanvas);
 
 function updateStatus() {
     var fac = appliedFactor();
-    var text = "Native video: " + video.videoWidth + "x" + video.videoHeight +
-               " | on-screen: " + canvas.width + "x" + canvas.height +
-               " (scale " + (canvas.width / video.videoWidth).toFixed(3) + "x" +
-               (canvas.height / video.videoHeight).toFixed(3) + ")";
+    var text = "Video: " + video.videoWidth + "x" + video.videoHeight +
+               " | on-screen " +
+               " scale " + (canvas.width / video.videoWidth).toFixed(2) + ")";
     if (boxesByFrame.size) {
         var total = 0;
         boxesByFrame.forEach(function (b) { total += b.length; });
@@ -114,8 +113,7 @@ function updateStatus() {
     }
     text += " | coords x" + fac.toFixed(3) + " (1/" + parseFloat(scaleFactorEl.value) + ")" +
             " | speed " + currentSpeed().toFixed(2) + "x" +
-            " | zoom " + view.zoom.toFixed(2) + "x, pan (" +
-            Math.round(view.panX) + "," + Math.round(view.panY) + ")";
+            " | zoom " + view.zoom.toFixed(2) + "x";
     statusEl.textContent = text;
     // If the corrected box coordinates still reach beyond the video frame, the
     // scale factor is definitely too low (typically still at its default 1).
