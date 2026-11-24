@@ -339,7 +339,11 @@ function parseTsvText(file, text) {
         // Resolve column positions from the header row by name, so that any
         // extra columns (e.g. x and y) can be present and are simply ignored.
         var header = null;
-        var col = { frame: 0, y0: 1, x0: 2, y1: 3, x1: 4 }; // fallback assumption
+        // Positions of the required columns, plus optional extra ones (id, conf,
+        // angle, length, width) that are only used when their column exists.
+        var col = { frame: 0, y0: 1, x0: 2, y1: 3, x1: 4,
+                    id: -1, conf: -1, angle: -1, len: -1, hgt: -1,
+                    px: -1, py: -1 }; // fallback
         for (var i = 0; i < lines.length && header === null; i++) {
             var t = lines[i].split("\t");
             if (t.length < 2) continue;
@@ -348,13 +352,18 @@ function parseTsvText(file, text) {
             if (idx["frame"] !== undefined &&
                 idx["bbox-0"] !== undefined &&
                 idx["bbox-3"] !== undefined) {
-                col = {
-                    frame: idx["frame"],
-                    y0: idx["bbox-0"], // start row (y)
-                    x0: idx["bbox-1"], // start col (x)
-                    y1: idx["bbox-2"], // end row (y)
-                    x1: idx["bbox-3"]  // end col (x)
-                };
+                col.frame = idx["frame"];
+                col.y0 = idx["bbox-0"]; // start row (y)
+                col.x0 = idx["bbox-1"]; // start col (x)
+                col.y1 = idx["bbox-2"]; // end row (y)
+                col.x1 = idx["bbox-3"]; // end col (x)
+                if (idx["id"] !== undefined) col.id = idx["id"];
+                if (idx["conf"] !== undefined) col.conf = idx["conf"];
+                if (idx["angle"] !== undefined) col.angle = idx["angle"];
+                if (idx["length"] !== undefined) col.len = idx["length"];
+                if (idx["width"] !== undefined) col.hgt = idx["width"];
+                if (idx["x"] !== undefined) col.px = idx["x"];
+                if (idx["y"] !== undefined) col.py = idx["y"];
                 header = i;
             }
         }
@@ -382,6 +391,15 @@ function parseTsvText(file, text) {
             if (y1 > maxBoxY) maxBoxY = y1;
 
             var box = { x: x0, y: y0, x1: x1, y1: y1 };
+            // Optional extra values; only stored when their column exists and
+            // holds a number.
+            if (col.id >= 0) { var idv = parseFloat(t[col.id]); if (isFinite(idv)) box.id = idv; }
+            if (col.conf >= 0) { var cfv = parseFloat(t[col.conf]); if (isFinite(cfv)) box.conf = cfv; }
+            if (col.angle >= 0) { var anv = parseFloat(t[col.angle]); if (isFinite(anv)) box.angle = anv; }
+            if (col.len >= 0) { var lnv = parseFloat(t[col.len]); if (isFinite(lnv)) box.len = lnv; }
+            if (col.hgt >= 0) { var hgv = parseFloat(t[col.hgt]); if (isFinite(hgv)) box.hgt = hgv; }
+            if (col.px >= 0) { var pxv = parseFloat(t[col.px]); if (isFinite(pxv)) box.px = pxv; }
+            if (col.py >= 0) { var pyv = parseFloat(t[col.py]); if (isFinite(pyv)) box.py = pyv; }
             if (!boxesByFrame.has(frame)) {
                 boxesByFrame.set(frame, [box]);
                 counts.frames++;
@@ -453,12 +471,55 @@ function draw() {
         if (boxes && video.videoWidth > 0) {
             // Coordinates corrected for e.g. micrometers (still in native pixels)
             var corr = appliedFactor();
-            ctx.strokeStyle = "#00ff00";
+            ctx.strokeStyle = "#0033cc"; // dark blueish overlay
             ctx.lineWidth = 2 / s; // ~2px on screen, at any zoom level
             for (var i = 0; i < boxes.length; i++) {
                 var b = boxes[i];
                 ctx.strokeRect(b.x * corr, b.y * corr,
                                (b.x1 - b.x) * corr, (b.y1 - b.y) * corr);
+
+                // Ellipse from optional angle/length/width columns (angle in
+                // radians), centered on the bounding box; length/width are
+                // corrected like the box coordinates. The angle is interpreted
+                // relative to the image vertical (row axis). The major axis
+                // (length) is drawn along angle + PI/2.
+                if (b.angle !== undefined && b.len !== undefined && b.hgt !== undefined &&
+                    b.len > 0 && b.hgt > 0) {
+                    ctx.beginPath();
+                    ctx.ellipse((b.x + b.x1) / 2 * corr, (b.y + b.y1) / 2 * corr,
+                                b.len / 2 * corr, b.hgt / 2 * corr,
+                                b.angle + Math.PI / 2, 0, 2 * Math.PI);
+                    ctx.stroke();
+                }
+
+                // Optional dot at the x/y column position (yellowish, the
+                // complement of the dark blue overlay), constant size on screen.
+                if (b.px !== undefined && b.py !== undefined) {
+                    ctx.fillStyle = "#ffcc00";
+                    ctx.beginPath();
+                    ctx.arc(b.px * corr, b.py * corr, 3 / s, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
+
+                // Optional labels: id (integer) below the top-right corner,
+                // conf (two decimals) below the bottom-right corner of the box.
+                // Font size divided by s keeps the text at a constant size on
+                // screen at any zoom level.
+                var fs = 18 / s;
+                if (b.id !== undefined) {
+                    ctx.fillStyle = "#0033cc";
+                    ctx.font = fs + "px sans-serif";
+                    ctx.textAlign = "left";
+                    ctx.textBaseline = "bottom";
+                    ctx.fillText(String(Math.round(b.id)), b.x1 * corr, b.y * corr);
+                }
+                if (b.conf !== undefined) {
+                    ctx.fillStyle = "#0033cc";
+                    ctx.font = fs + "px sans-serif";
+                    ctx.textAlign = "left";
+                    ctx.textBaseline = "top";
+                    ctx.fillText(b.conf.toFixed(2), b.x1 * corr, b.y1 * corr);
+                }
             }
         }
     }
