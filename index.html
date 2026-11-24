@@ -57,6 +57,10 @@ var statusEl = document.getElementById("status");
 
 // Map from frame number -> array of boxes {x, y, x1, y1} (native video pixels)
 var boxesByFrame = new Map();
+// Largest box coordinate over the current TSV (file units). Compared against the
+// video dimensions after the factor correction to detect a too-low scale factor.
+var maxBoxX = 0;
+var maxBoxY = 0;
 // Frame whose boxes are shown in the overlay while the video is paused.
 // While playing, the overlay follows video.currentTime instead.
 var overlayFrame = 0;
@@ -102,6 +106,18 @@ function updateStatus() {
             " | zoom " + view.zoom.toFixed(2) + "x, pan (" +
             Math.round(view.panX) + "," + Math.round(view.panY) + ")";
     statusEl.textContent = text;
+    // If the corrected box coordinates still reach beyond the video frame, the
+    // scale factor is definitely too low (typically still at its default 1).
+    // Show only the minimal factor value that would make the boxes fit.
+    if (boxesByFrame.size && video.videoWidth > 0 && video.videoHeight > 0) {
+        var need = Math.max(maxBoxX / video.videoWidth,
+                            maxBoxY / video.videoHeight);
+        if (need > (parseFloat(scaleFactorEl.value) || 1)) {
+            statusEl.innerHTML += ' <span style="color:#c00;font-weight:bold;">' +
+                "WARNING: scale factor too low - set the factor to at least " +
+                (Math.ceil(need * 100) / 100).toFixed(2) + "</span>";
+        }
+    }
 }
 
 // Reparse nothing: the factor is applied at draw time, so just refresh the
@@ -315,6 +331,8 @@ document.getElementById("tsv-file").addEventListener("change", function (e) {
 
 function parseTsvText(file, text) {
     boxesByFrame.clear();
+    maxBoxX = 0;
+    maxBoxY = 0;
     if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // strip UTF-8 BOM
     var lines = text.split(/\r?\n/);
 
@@ -360,6 +378,8 @@ function parseTsvText(file, text) {
             // Normalize so the box always has a positive size
             if (x1 < x0) { var tmp = x0; x0 = x1; x1 = tmp; }
             if (y1 < y0) { var tmp2 = y0; y0 = y1; y1 = tmp2; }
+            if (x1 > maxBoxX) maxBoxX = x1;
+            if (y1 > maxBoxY) maxBoxY = y1;
 
             var box = { x: x0, y: y0, x1: x1, y1: y1 };
             if (!boxesByFrame.has(frame)) {
