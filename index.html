@@ -490,42 +490,37 @@ function parseTsvText(file, text) {
     boxesByFrame.clear();
     maxBoxX = 0;
     maxBoxY = 0;
-    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // strip UTF-8 BOM
     var lines = text.split(/\r?\n/);
 
         // Resolve column positions from the header row by name, so that any
         // extra columns (e.g. x and y) can be present and are simply ignored.
-        var header = null;
+        // Every file has a header, so it is always the first line.
+        var header = lines[0].split("\t");
         // Positions of the required columns, plus optional extra ones (id, conf,
         // angle, length, width) that are only used when their column exists.
         var col = { frame: 0, y0: 1, x0: 2, y1: 3, x1: 4,
                     id: -1, conf: -1, angle: -1, len: -1, hgt: -1,
-                    px: -1, py: -1 }; // fallback
-        for (var i = 0; i < lines.length && header === null; i++) {
-            var t = lines[i].split("\t");
-            if (t.length < 2) continue;
-            var idx = {};
-            for (var c = 0; c < t.length; c++) idx[t[c].trim().toLowerCase()] = c;
-            if (idx["frame"] !== undefined &&
-                idx["bbox-0"] !== undefined &&
-                idx["bbox-3"] !== undefined) {
-                col.frame = idx["frame"];
-                col.y0 = idx["bbox-0"]; // start row (y)
-                col.x0 = idx["bbox-1"]; // start col (x)
-                col.y1 = idx["bbox-2"]; // end row (y)
-                col.x1 = idx["bbox-3"]; // end col (x)
-                if (idx["id"] !== undefined) col.id = idx["id"];
-                if (idx["conf"] !== undefined) col.conf = idx["conf"];
-                if (idx["angle"] !== undefined) col.angle = idx["angle"];
-                if (idx["length"] !== undefined) col.len = idx["length"];
-                if (idx["width"] !== undefined) col.hgt = idx["width"];
-                if (idx["x"] !== undefined) col.px = idx["x"];
-                if (idx["y"] !== undefined) col.py = idx["y"];
-                header = i;
-            }
+                    px: -1, py: -1 };
+        var idx = {};
+        for (var c = 0; c < header.length; c++) idx[header[c].trim().toLowerCase()] = c;
+        if (idx["frame"] !== undefined &&
+            idx["bbox-0"] !== undefined &&
+            idx["bbox-3"] !== undefined) {
+            col.frame = idx["frame"];
+            col.y0 = idx["bbox-0"]; // start row (y)
+            col.x0 = idx["bbox-1"]; // start col (x)
+            col.y1 = idx["bbox-2"]; // end row (y)
+            col.x1 = idx["bbox-3"]; // end col (x)
+            if (idx["id"] !== undefined) col.id = idx["id"];
+            if (idx["conf"] !== undefined) col.conf = idx["conf"];
+            if (idx["angle"] !== undefined) col.angle = idx["angle"];
+            if (idx["length"] !== undefined) col.len = idx["length"];
+            if (idx["width"] !== undefined) col.hgt = idx["width"];
+            if (idx["x"] !== undefined) col.px = idx["x"];
+            if (idx["y"] !== undefined) col.py = idx["y"];
         }
         var counts = { frames: 0, boxes: 0 };
-        var start = (header !== null) ? header + 1 : 0;
+        var start = 1;
         for (var r = start; r < lines.length; r++) {
             var line = lines[r].trim();
             if (line === "") continue;
@@ -568,15 +563,8 @@ function parseTsvText(file, text) {
         // (Re)build the layer checkboxes to the right of the canvas; disabled
         // for columns this file does not have.
         buildLayerCheckboxes(col);
-        if (header === null && counts.frames === 0) {
-            statusEl.textContent = "TSV: " + file.name + " - no data parsed, " +
-                "no header row with 'frame' and 'bbox-N' columns was found.";
-            return;
-        }
-        statusEl.textContent = (header !== null ? "TSV: " + file.name +
-            " (header row " + (header + 1) + ")" : "TSV: " + file.name +
-            " (no header found, used first 5 columns)") +
-            " - " + counts.boxes + " boxes across " + counts.frames + " frames";
+        statusEl.textContent = "TSV: " + file.name + " - " + counts.boxes +
+            " boxes across " + counts.frames + " frames";
         updateStatus();
 }
 
