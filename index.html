@@ -72,7 +72,9 @@ body {
 
 <div id="header">
     <input type="file" id="video-file" accept="video/*">
-    <input type="file" id="tsv-file" accept=".tsv,.txt,text/tab-separated-values">
+    <!-- The overlay can only be loaded after a video, so it starts disabled
+         and is enabled by the video-file change handler. -->
+    <input type="file" id="tsv-file" accept=".tsv,.txt,text/tab-separated-values" disabled>
     <span>Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):</span>
     <input type="number" id="scale-factor" value="1" min="1" step="any" title="See the status line for the applied correction (1 / factor)">
 </div>
@@ -119,6 +121,7 @@ var video = document.getElementById("video");
 var canvas = document.getElementById("stage");
 var ctx = canvas.getContext("2d");
 var scaleFactorEl = document.getElementById("scale-factor");
+var tsvFileEl = document.getElementById("tsv-file");
 
 // File coordinates are multiplied by this before drawing. A factor of 5 means
 // the values are 5x the pixel values, so the correction is 1/5. Default 1.
@@ -213,7 +216,18 @@ document.getElementById("video-file").addEventListener("change", function (e) {
     var file = e.target.files[0];
     if (!file) return;
     if (video.src) URL.revokeObjectURL(video.src);
+    // A new video invalidates the whole overlay: drop every box, the scale
+    // warning statistics, the paused frame, and the layer toggles, and forget
+    // the overlay file (its input is emptied below, so picking the same file
+    // again still fires a change event).
     boxesByFrame.clear();
+    maxBoxX = 0;
+    maxBoxY = 0;
+    overlayFrame = 0;
+    panelEl.textContent = "";
+    overlayChk = {};
+    tsvFileEl.value = "";
+    tsvFileEl.disabled = false; // overlay may only be loaded after a video
     view.zoom = 1;
     view.panX = 0;
     view.panY = 0;
@@ -463,7 +477,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 // ----- TSV loading -----
-document.getElementById("tsv-file").addEventListener("change", function (e) {
+tsvFileEl.addEventListener("change", function (e) {
     var file = e.target.files[0];
     if (!file) return;
 
