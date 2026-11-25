@@ -651,7 +651,10 @@
           if (t.length <= Math.max(col.frame, col.x0, col.y0, col.x1, col.y1))
             continue;
 
-          var frame = parseFloat(t[col.frame]);
+          // The frame column is guaranteed to be an integer, so parseInt
+          // (not parseFloat) is enough; the NaN guard below stays as a safety
+          // net for malformed values.
+          var frame = parseInt(t[col.frame], 10);
           if (!isFinite(frame)) continue;
 
           var y0 = parseFloat(t[col.y0]);
