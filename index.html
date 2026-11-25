@@ -72,7 +72,7 @@ body {
 
 <div id="header">
     <input type="file" id="video-file" accept="video/*">
-    <input type="file" id="tsv-file" accept=".tsv,.txt,.gz,text/tab-separated-values,application/gzip,application/x-gzip">
+    <input type="file" id="tsv-file" accept=".tsv,.txt,text/tab-separated-values">
     <span>Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):</span>
     <input type="number" id="scale-factor" value="1" min="1" step="any" title="See the status line for the applied correction (1 / factor)">
 </div>
@@ -468,18 +468,6 @@ document.getElementById("tsv-file").addEventListener("change", function (e) {
     if (!file) return;
 
     file.arrayBuffer().then(function (buffer) {
-        var bytes = new Uint8Array(buffer);
-        if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-            // gzip file (magic bytes 1f 8b): decompress and parse the result
-            statusEl.textContent = "TSV: " + file.name + " (decompressing...)";
-            new Response(new Blob([bytes]).stream()
-                .pipeThrough(new DecompressionStream("gzip"))).text()
-                .then(function (text) { parseTsvText(file, text); })
-                .catch(function (err) {
-                    statusEl.textContent = "TSV: " + file.name + " - decompression error: " + err;
-                });
-            return;
-        }
         parseTsvText(file, new TextDecoder("utf-8").decode(buffer));
     }).catch(function (err) {
         statusEl.textContent = "Error reading " + file.name + ": " + err;
