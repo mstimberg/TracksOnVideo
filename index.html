@@ -740,7 +740,10 @@
             // start is the byte offset of the frame's first box line; end is
             // updated below to just past its last box line (i.e. the start of
             // the following line).
-            frameIndex.set(frame, { start: lineStart, end: lineStart, boxCount: 0 });
+            // We include skipped frames explicitly
+            for (var f = lastFrame + 1; f <= frame; f++) {
+              frameIndex.set(f, { start: lineStart, end: lineStart, boxCount: 0 });
+            }
             lastFrame = frame;
             tsvTotalFrames++;
           }
@@ -820,8 +823,8 @@
       }
 
       // Phase 2: on-demand parsing. Returns the boxes of the given frame,
-      // parsing the frame's own lines plus CONTEXT_BEFORE lines before its
-      // first box line and CONTEXT_AFTER lines after its last one. The parsed
+      // parsing the frame's own lines plus CONTEXT_BEFORE frames before its
+      // first box line and CONTEXT_AFTER frames after its last one. The parsed
       // boxes are cached per frame (LRU), so already-parsed regions are not
       // re-parsed. Returns null when the frame has no boxes.
       function getFrameBoxes(frame) {
@@ -836,25 +839,28 @@
         var entry = frameIndex.get(frame);
         if (!entry) return null;
 
-        // The frame's own lines are [start, end); the context extends 30 lines
-        // before the first box line and 60 lines after the last one, clamped to
-        // the file bounds. The neighboring frames' boxes end up in the cache
+        // The frame's own lines are [start, end); the context extends CONTEXT_BEFORE
+        // frames before the first box line and CONTEXT_AFTER frames after the last one,
+        // clamped to the file bounds. The neighboring frames' boxes end up in the cache
         // too, so stepping through the video mostly hits the cache.
         var from = entry.start;
-        for (var i = 0; i < CONTEXT_BEFORE && from > tsvDataStart; i++) {
-          var prev = tsvText.lastIndexOf(tsvEol, from - tsvEol.length - 1);
-          if (prev < tsvDataStart - tsvEol.length) break;
-          from = prev + tsvEol.length;
-        }
         var to = entry.end;
-        for (var j = 0; j < CONTEXT_AFTER && to < tsvText.length; j++) {
-          var next = tsvText.indexOf(tsvEol, to);
-          if (next === -1) {
-            to = tsvText.length;
-            break;
-          }
-          to = next + tsvEol.length;
+        
+        // Find the start and end of the context by clamping to frame boundaries
+        var contextStartFrame = Math.max(0, frame - CONTEXT_BEFORE);
+        var contextEndFrame = Math.min(frame + CONTEXT_AFTER, tsvTotalFrames - 1);
+        
+        // Get the actual byte offsets for the context frames
+        var contextStartEntry = frameIndex.get(contextStartFrame);
+        if (contextStartEntry) {
+          from = contextStartEntry.start;
         }
+        
+        var contextEndEntry = frameIndex.get(contextEndFrame);
+        if (contextEndEntry) {
+          to = contextEndEntry.end;
+        }
+        
         var chunk = tsvText.substring(from, to);
         var lines = chunk.split(tsvEol);
         for (var r = 0; r < lines.length; r++) {
