@@ -190,25 +190,29 @@
 
       // Index of the loaded TSV: frame number -> {start, end, boxCount}, where
       // start/end are byte offsets of the frame's first box line and just past
-      // its last box line. Built by one synchronous pass over the whole file;
-      // the boxes themselves are parsed on demand (see getFrameBoxes). Frames
-      // without boxes are implicit gaps and have no entry.
+      // its last box line. Built incrementally by the streaming index pass
+      // (indexTsv); the boxes themselves are parsed on demand (see
+      // getFrameBoxes). Frames without boxes are implicit gaps and have no
+      // entry.
       var frameIndex = new Map();
       // Cache of parsed boxes, keyed by frame, LRU-evicted at FRAME_CACHE_MAX.
       var frameCache = new Map();
       var FRAME_CACHE_MAX = 120;
-      // Full text of the loaded TSV, kept for on-demand parsing. The index
-      // stores raw byte offsets into this string; the file is ASCII-only, so
-      // character offsets equal byte offsets.
-      var tsvText = null;
+      // Frames whose on-demand slice read is currently in flight; a second
+      // getFrameBoxes call for the same frame does not start a duplicate read.
+      var pendingReads = new Set();
+      // The loaded TSV File, kept for on-demand file.slice reads. The index
+      // stores raw byte offsets into this file; it is ASCII-only, so character
+      // offsets equal byte offsets.
+      var tsvFile = null;
       // Line ending used by the file ("\n" or "\r\n"), detected from the
       // header line. All lines are guaranteed to use the same ending.
       var tsvEol = null;
-      // Byte offset of the first data line (just past the header line's
-      // terminator); data lines start here.
-      var tsvDataStart = 0;
-      // Resolved column positions of the loaded TSV (see parseTsvText).
+      // Resolved column positions of the loaded TSV (see indexTsv).
       var tsvCol = null;
+      // Generation counter bumped on every file (re)load; in-flight index
+      // passes and on-demand reads from an older file discard their results.
+      var tsvGen = 0;
       // Totals over the whole TSV, computed by the index pass.
       var tsvTotalBoxes = 0;
       var tsvTotalFrames = 0;
@@ -314,9 +318,10 @@
           // again still fires a change event).
           frameIndex.clear();
           frameCache.clear();
-          tsvText = null;
+          pendingReads.clear();
+          tsvGen++;
+          tsvFile = null;
           tsvEol = null;
-          tsvDataStart = 0;
           tsvCol = null;
           tsvTotalBoxes = 0;
           tsvTotalFrames = 0;
@@ -614,36 +619,14 @@
       tsvFileEl.addEventListener("change", function (e) {
         var file = e.target.files[0];
         if (!file) return;
-
-        file
-          .arrayBuffer()
-          .then(function (buffer) {
-            parseTsvText(file, new TextDecoder("utf-8").decode(buffer));
-          })
-          .catch(function (err) {
-            statusEl.textContent = "Error reading " + file.name + ": " + err;
-          });
+        indexTsv(file);
       });
 
-      function parseTsvText(file, text) {
-        frameIndex.clear();
-        frameCache.clear();
-        maxBoxX = 0;
-        maxBoxY = 0;
-        tsvTotalBoxes = 0;
-        tsvTotalFrames = 0;
-        tsvText = text;
-
-        // Detect the line ending from the header line: "\r\n" or "\n" (never
-        // just "\r"). All lines are guaranteed to use the same ending.
-        var nl = text.indexOf("\n");
-        tsvEol = nl > 0 && text.charAt(nl - 1) === "\r" ? "\r\n" : "\n";
-        tsvDataStart = nl + 1;
-
-        // Resolve column positions from the header row by name, so that any
-        // extra columns (e.g. x and y) can be present and are simply ignored.
-        // Every file has a header, so it is always the first line.
-        var header = text.substring(0, nl).split("\t");
+      // Resolve column positions from the header row by name, so that any
+      // extra columns (e.g. x and y) can be present and are simply ignored.
+      // Every file has a header, so it is always the first line.
+      function resolveColumns(headerLine) {
+        var header = headerLine.split("\t");
         // Positions of the required columns, plus optional extra ones (id, conf,
         // angle, length, width) that are only used when their column exists.
         var col = {
@@ -681,46 +664,65 @@
           if (idx["x"] !== undefined) col.px = idx["x"];
           if (idx["y"] !== undefined) col.py = idx["y"];
         }
-        tsvCol = col;
+        return col;
+      }
 
-        // Phase 1: one synchronous pass over the whole file. Only the frame
-        // number, the box count per line, and the byte offsets of each frame's
-        // lines are recorded (plus the totals and the max coordinates); the box
-        // objects themselves are parsed on demand in getFrameBoxes. The
-        // per-line validation is identical to the parsing step, so the index
-        // always matches what parsing would produce.
-        var lastFrame = -1;
-        var pos = tsvDataStart;
-        var eolLen = tsvEol.length;
-        while (pos < text.length) {
-          var lineStart = pos;
-          var lineEnd = text.indexOf(tsvEol, pos);
-          var line;
-          if (lineEnd === -1) {
-            line = text.substring(pos);
-            pos = text.length;
-          } else {
-            line = text.substring(pos, lineEnd);
-            pos = lineEnd + eolLen;
+      // Phase 1: stream the file and build the byte-offset index without ever
+      // holding the whole text in memory. The file is decoded chunk by chunk;
+      // complete lines are processed as they arrive, and the byte offset of
+      // each frame's first box line is recorded. Boxes themselves are parsed
+      // on demand in getFrameBoxes. The per-line validation is identical to
+      // the parsing step, so the index always matches what parsing produces.
+      async function indexTsv(file) {
+        var gen = ++tsvGen;
+        frameIndex.clear();
+        frameCache.clear();
+        pendingReads.clear();
+        maxBoxX = 0;
+        maxBoxY = 0;
+        tsvTotalBoxes = 0;
+        tsvTotalFrames = 0;
+        tsvCol = null;
+        tsvEol = "\n";
+        tsvFile = file;
+
+        var col = null;
+        var cur = null;
+        var pos = 0; // byte offset of the start of the current line
+        var bytesRead = 0;
+        var remainder = "";
+        var headerSeen = false;
+        var decoder = new TextDecoder("utf-8");
+        var reader = file.stream().getReader();
+
+        // Process one complete line (without its terminator). The first line is
+        // the header; every later line is a box line. Byte offsets are UTF-8
+        // byte offsets; the files are ASCII-only, so the decoded character
+        // count equals the byte count.
+        function handleLine(line) {
+          if (!headerSeen) {
+            headerSeen = true;
+            tsvEol = line.endsWith("\r") ? "\r\n" : "\n";
+            col = resolveColumns(line);
+            tsvCol = col;
+            return;
           }
-          line = line.trim();
-          if (line === "") continue;
           var t = line.split("\t");
           if (t.length <= Math.max(col.frame, col.x0, col.y0, col.x1, col.y1))
-            continue;
+            return;
 
           // The frame column is guaranteed to be an integer, so parseInt
           // (not parseFloat) is enough; the NaN guard below stays as a safety
           // net for malformed values.
           var frame = parseInt(t[col.frame], 10);
-          if (!isFinite(frame)) continue;
+          if (!isFinite(frame)) return;
 
           var y0 = parseFloat(t[col.y0]);
           var x0 = parseFloat(t[col.x0]);
           var y1 = parseFloat(t[col.y1]);
           var x1 = parseFloat(t[col.x1]);
           if (!isFinite(y0) || !isFinite(x0) || !isFinite(y1) || !isFinite(x1))
-            continue;
+            return;
 
           // Normalize so the box always has a positive size
           if (x1 < x0) {
@@ -736,31 +738,77 @@
           if (x1 > maxBoxX) maxBoxX = x1;
           if (y1 > maxBoxY) maxBoxY = y1;
 
-          if (frame !== lastFrame) {
+          if (!cur || cur.frame !== frame) {
             // start is the byte offset of the frame's first box line; end is
             // updated below to just past its last box line (i.e. the start of
-            // the following line).
-            // We include skipped frames explicitly
-            for (var f = lastFrame + 1; f <= frame; f++) {
-              frameIndex.set(f, { start: lineStart, end: lineStart, boxCount: 0 });
-            }
-            lastFrame = frame;
+            // the following line). Frames without boxes are implicit gaps and
+            // get no entry.
+            if (cur) frameIndex.set(cur.frame, cur);
+            cur = { frame: frame, start: pos, boxCount: 0 };
             tsvTotalFrames++;
           }
-          var entry = frameIndex.get(frame);
-          entry.boxCount++;
-          entry.end = pos;
+          cur.boxCount++;
+          cur.end = pos + line.length + 1;
           tsvTotalBoxes++;
         }
 
-        // (Re)build the layer checkboxes to the right of the canvas; disabled
-        // for columns this file does not have.
-        buildLayerCheckboxes(col);
-        updateStatus();
+        try {
+          for (;;) {
+            var res = await reader.read();
+            if (res.done) break;
+            if (gen !== tsvGen) return; // a newer file replaced this one
+            bytesRead += res.value.byteLength;
+            remainder += decoder.decode(res.value, { stream: true });
+            // Process all complete lines in the buffer
+            for (;;) {
+              var nl = remainder.indexOf("\n");
+              if (nl === -1) break;
+              var line = remainder.substring(0, nl);
+              remainder = remainder.substring(nl + 1);
+              handleLine(line);
+              pos += line.length + 1;
+            }
+            if (gen !== tsvGen) return; // a newer file replaced this one
+            statusEl.textContent =
+              "Indexing " + file.name + "... " +
+              Math.round((bytesRead / file.size) * 100) + "%";
+            // Yield so the UI stays responsive while the index is built
+            await new Promise(function (resolve) {
+              setTimeout(resolve, 0);
+            });
+          }
+          // Flush the decoder and process any final unterminated line
+          if (gen !== tsvGen) return; // a newer file replaced this one
+          var tail = decoder.decode();
+          if (tail !== "") {
+            remainder += tail;
+            for (;;) {
+              var nl2 = remainder.indexOf("\n");
+              if (nl2 === -1) break;
+              var line2 = remainder.substring(0, nl2);
+              remainder = remainder.substring(nl2 + 1);
+              handleLine(line2);
+              pos += line2.length + 1;
+            }
+            if (remainder !== "") {
+              handleLine(remainder);
+              pos += remainder.length;
+            }
+          }
+          if (cur) frameIndex.set(cur.frame, cur);
+          if (gen !== tsvGen) return;
+          // (Re)build the layer checkboxes to the right of the canvas; disabled
+          // for columns this file does not have.
+          buildLayerCheckboxes(col);
+          updateStatus();
+        } catch (err) {
+          if (gen === tsvGen)
+            statusEl.textContent = "Error reading " + file.name + ": " + err;
+        }
       }
 
       // Parse one TSV line into a box object, or null when the line is not a
-      // valid box line. Must agree with the index pass in parseTsvText.
+      // valid box line. Must agree with the index pass in indexTsv.
       function parseBoxLine(line, col) {
         var t = line.split("\t");
         if (t.length <= Math.max(col.frame, col.x0, col.y0, col.x1, col.y1))
@@ -828,7 +876,7 @@
       // boxes are cached per frame (LRU), so already-parsed regions are not
       // re-parsed. Returns null when the frame has no boxes.
       function getFrameBoxes(frame) {
-        if (!tsvText || !tsvCol) return null;
+        if (!tsvCol || !tsvFile) return null;
         if (frameCache.has(frame)) {
           // Refresh the LRU position
           var hit = frameCache.get(frame);
@@ -845,41 +893,67 @@
         // too, so stepping through the video mostly hits the cache.
         var from = entry.start;
         var to = entry.end;
-        
-        // Find the start and end of the context by clamping to frame boundaries
+
+        // Find the start and end of the context by clamping to frame boundaries.
+        // The count-based clamp (tsvTotalFrames - 1) can end up below the requested
+        // frame for the last frames of a file, so never clamp below the frame itself.
         var contextStartFrame = Math.max(0, frame - CONTEXT_BEFORE);
         var contextEndFrame = Math.min(frame + CONTEXT_AFTER, tsvTotalFrames - 1);
-        
+        if (contextEndFrame < frame) contextEndFrame = frame;
+
         // Get the actual byte offsets for the context frames
         var contextStartEntry = frameIndex.get(contextStartFrame);
         if (contextStartEntry) {
           from = contextStartEntry.start;
         }
-        
+
         var contextEndEntry = frameIndex.get(contextEndFrame);
         if (contextEndEntry) {
           to = contextEndEntry.end;
         }
-        
-        var chunk = tsvText.substring(from, to);
-        var lines = chunk.split(tsvEol);
-        for (var r = 0; r < lines.length; r++) {
-          var line = lines[r].trim();
-          if (line === "") continue;
-          var box = parseBoxLine(line, tsvCol);
-          if (!box) continue;
-          var f = parseInt(line.split("\t")[tsvCol.frame], 10);
-          if (!frameCache.has(f)) {
-            frameCache.set(f, [box]);
-          } else {
-            frameCache.get(f).push(box);
-          }
-        }
-        // Evict the least recently used entry when the cache is full
-        while (frameCache.size > FRAME_CACHE_MAX) {
-          frameCache.delete(frameCache.keys().next().value);
-        }
-        return frameCache.get(frame) || null;
+
+        // Cache miss: read the slice from the file asynchronously and fill the
+        // cache; the boxes show up on the next draw. A read already in flight
+        // for this frame is not started twice.
+        if (pendingReads.has(frame)) return null;
+        pendingReads.add(frame);
+        var gen = tsvGen;
+        tsvFile
+          .slice(from, to)
+          .arrayBuffer()
+          .then(function (buf) {
+            if (gen !== tsvGen) return; // file was swapped while reading
+            var text = new TextDecoder("utf-8").decode(buf);
+            var lines = text.split(tsvEol);
+            var seen = new Set();
+            for (var r = 0; r < lines.length; r++) {
+              var line = lines[r].trim();
+              if (line === "") continue;
+              var box = parseBoxLine(line, tsvCol);
+              if (!box) continue;
+              var f = parseInt(line.split("\t")[tsvCol.frame], 10);
+              // Frames already parsed by an earlier fill are complete (a frame's
+              // lines are contiguous), so skip them instead of duplicating boxes.
+              if (frameCache.has(f) && !seen.has(f)) continue;
+              seen.add(f);
+              if (!frameCache.has(f)) {
+                frameCache.set(f, [box]);
+              } else {
+                frameCache.get(f).push(box);
+              }
+            }
+            // Evict the least recently used entry when the cache is full
+            while (frameCache.size > FRAME_CACHE_MAX) {
+              frameCache.delete(frameCache.keys().next().value);
+            }
+            // Redraw so the freshly parsed boxes show up
+            requestAnimationFrame(draw);
+          })
+          .catch(function () {})
+          .then(function () {
+            if (gen === tsvGen) pendingReads.delete(frame);
+          });
+        return null;
       }
 
       // Build the layer checkboxes from the columns of the loaded TSV. Every column
