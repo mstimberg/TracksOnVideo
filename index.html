@@ -93,6 +93,16 @@
         display: block;
         margin: 3px 0;
       }
+      #layer-panel label button {
+        width: 18px;
+        height: 12px;
+        margin-left: 6px;
+        padding: 0;
+        border: 1px solid #888;
+        border-radius: 3px;
+        vertical-align: middle;
+        cursor: pointer;
+      }
     </style>
   </head>
   <body>
@@ -189,13 +199,15 @@
       var overlayChk = {};
 
       // Overlay feature definitions: one entry per optional overlay, with the
-      // checkbox label, an existence test against the resolved TSV columns, and
-      // the drawing function. Adding a new overlay type means adding one entry
-      // here plus its draw function.
+      // checkbox label, an existence test against the resolved TSV columns, the
+      // drawing function, and the color used by that function (changeable via
+      // the color swatch next to the checkbox). Adding a new overlay type means
+      // adding one entry here plus its draw function.
       var overlayDefs = [
         {
           key: "bbox",
           label: "bounding boxes",
+          color: "#0033cc",
           exists: function () {
             return true;
           },
@@ -204,6 +216,7 @@
         {
           key: "id",
           label: "id",
+          color: "#0033cc",
           exists: function (col) {
             return col.id >= 0;
           },
@@ -212,6 +225,7 @@
         {
           key: "conf",
           label: "confidence",
+          color: "#0033cc",
           exists: function (col) {
             return col.conf >= 0;
           },
@@ -220,6 +234,7 @@
         {
           key: "xy",
           label: "center",
+          color: "#ffcc00",
           exists: function (col) {
             return col.px >= 0 && col.py >= 0;
           },
@@ -228,6 +243,7 @@
         {
           key: "ellipse",
           label: "ellipse",
+          color: "#0033cc",
           exists: function (col) {
             return col.angle >= 0 && col.len >= 0 && col.hgt >= 0;
           },
@@ -236,11 +252,11 @@
       ];
 
       // Drawing functions for the overlay features. Each receives the canvas
-      // context, the box, the coordinate correction factor, and the current
-      // scale; it sets its own style and returns early when the box lacks the
-      // columns it needs.
-      function drawBbox(ctx, b, corr, s) {
-        ctx.strokeStyle = "#0033cc"; // dark blueish overlay
+      // context, the box, the coordinate correction factor, the current scale,
+      // and the overlay color; it sets its own style and returns early when the
+      // box lacks the columns it needs.
+      function drawBbox(ctx, b, corr, s, color) {
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2 / s; // ~2px on screen, at any zoom level
         ctx.strokeRect(
           b.x * corr,
@@ -254,7 +270,7 @@
       // centered on the bounding box; length/width are corrected like the box
       // coordinates. The angle is interpreted relative to the image vertical
       // (row axis). The major axis (length) is drawn along angle + PI/2.
-      function drawEllipse(ctx, b, corr, s) {
+      function drawEllipse(ctx, b, corr, s, color) {
         if (
           b.angle === undefined ||
           b.len === undefined ||
@@ -264,7 +280,7 @@
         ) {
           return;
         }
-        ctx.strokeStyle = "#0033cc";
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2 / s;
         ctx.beginPath();
         ctx.ellipse(
@@ -279,11 +295,11 @@
         ctx.stroke();
       }
 
-      // Optional dot at the x/y column position (yellowish, the complement of
-      // the dark blue overlay), constant size on screen.
-      function drawXy(ctx, b, corr, s) {
+      // Optional dot at the x/y column position (the complement of the dark
+      // blue overlay), constant size on screen.
+      function drawXy(ctx, b, corr, s, color) {
         if (b.px === undefined || b.py === undefined) return;
-        ctx.fillStyle = "#ffcc00";
+        ctx.fillStyle = color;
         ctx.beginPath();
         ctx.arc(b.px * corr, b.py * corr, 3 / s, 0, 2 * Math.PI);
         ctx.fill();
@@ -292,18 +308,18 @@
       // Optional labels: id (integer) above the top-right corner, conf (two
       // decimals) below the bottom-right corner of the box. Font size divided
       // by s keeps the text at a constant size on screen at any zoom level.
-      function drawId(ctx, b, corr, s) {
+      function drawId(ctx, b, corr, s, color) {
         if (b.id === undefined) return;
-        ctx.fillStyle = "#0033cc";
+        ctx.fillStyle = color;
         ctx.font = 18 / s + "px sans-serif";
         ctx.textAlign = "left";
         ctx.textBaseline = "bottom";
         ctx.fillText(String(Math.round(b.id)), b.x1 * corr, b.y * corr);
       }
 
-      function drawConf(ctx, b, corr, s) {
+      function drawConf(ctx, b, corr, s, color) {
         if (b.conf === undefined) return;
-        ctx.fillStyle = "#0033cc";
+        ctx.fillStyle = color;
         ctx.font = 18 / s + "px sans-serif";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
@@ -1168,7 +1184,9 @@
       }
 
       // Build the layer checkboxes from the columns of the loaded TSV. Every column
-      // group that exists is checked by default; missing ones are disabled.
+      // group that exists is checked by default; missing ones are disabled. Next to
+      // each checkbox is a small color swatch button that opens a color selector;
+      // the chosen color is stored on the overlay def and used by its draw function.
       function buildLayerCheckboxes(col) {
         panelEl.textContent = "";
         overlayChk = {};
@@ -1185,6 +1203,31 @@
           var label = document.createElement("label");
           label.appendChild(cb);
           label.appendChild(document.createTextNode(" " + def.label));
+          // Small button showing the overlay color; clicking it opens the color
+          // selector. Disabled together with the checkbox when the column is
+          // missing from the file.
+          var swatch = document.createElement("button");
+          swatch.type = "button";
+          swatch.title = "Change " + def.label + " color";
+          swatch.style.background = def.color;
+          swatch.disabled = !exists;
+          var colorInput = document.createElement("input");
+          colorInput.type = "color";
+          colorInput.value = def.color;
+          colorInput.style.display = "none";
+          // Capture def/swatch/colorInput per iteration (var is function-scoped).
+          (function (def, swatch, colorInput) {
+            swatch.addEventListener("click", function () {
+              colorInput.click();
+            });
+            colorInput.addEventListener("input", function () {
+              def.color = colorInput.value;
+              swatch.style.background = def.color;
+              requestAnimationFrame(draw);
+            });
+          })(def, swatch, colorInput);
+          label.appendChild(swatch);
+          label.appendChild(colorInput);
           panelEl.appendChild(label);
           panelEl.appendChild(document.createElement("br"));
           overlayChk[def.key] = cb;
@@ -1255,12 +1298,12 @@
             var corr = appliedFactor();
             for (var i = 0; i < boxes.length; i++) {
               var b = boxes[i];
-              // Draw each enabled overlay feature; the draw functions set their
-              // own style and skip boxes that lack the needed columns.
+              // Draw each enabled overlay feature in its configured color; the
+              // draw functions skip boxes that lack the needed columns.
               for (var d = 0; d < overlayDefs.length; d++) {
                 var def = overlayDefs[d];
                 var chk = overlayChk[def.key];
-                if (chk && chk.checked) def.draw(ctx, b, corr, s);
+                if (chk && chk.checked) def.draw(ctx, b, corr, s, def.color);
               }
             }
           }
