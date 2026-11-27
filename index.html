@@ -216,11 +216,21 @@
       // Totals over the whole TSV, computed by the index pass.
       var tsvTotalBoxes = 0;
       var tsvTotalFrames = 0;
-      // Lines of context parsed around a requested frame's own lines: 30 before
-      // its first box line, 60 after its last one. The neighboring frames' boxes
-      // are cached too, so stepping through the video mostly hits the cache.
-      var CONTEXT_BEFORE = 30;
+      // Lines of context parsed after a requested frame's own lines: 60 frames
+      // forward. The upcoming frames' boxes are cached too, so playing forward
+      // mostly hits the cache.
       var CONTEXT_AFTER = 60;
+      // Frontier of the proactive prefetch: the highest frame whose boxes are
+      // known to be in the cache (advanced whenever a fill completes). When the
+      // playhead gets within PREFETCH_MARGIN frames of it, prefetchAhead reads
+      // the next block early, so the pause at the CONTEXT_AFTER frontier
+      // disappears.
+      var PREFETCH_MARGIN = 30;
+      var prefetchEnd = -1;
+      var prefetchInFlight = false;
+      // Highest frame number seen in the TSV. Frames without boxes are gaps
+      // with no index entry; this bounds the gap scan in prefetchAhead.
+      var tsvMaxFrame = -1;
       // Largest box coordinate over the current TSV (file units). Compared against the
       // video dimensions after the factor correction to detect a too-low scale factor.
       var maxBoxX = 0;
@@ -319,6 +329,9 @@
           frameIndex.clear();
           frameCache.clear();
           pendingReads.clear();
+          prefetchEnd = -1;
+          prefetchInFlight = false;
+          tsvMaxFrame = -1;
           tsvGen++;
           tsvFile = null;
           tsvEol = null;
@@ -678,6 +691,9 @@
         frameIndex.clear();
         frameCache.clear();
         pendingReads.clear();
+        prefetchEnd = -1;
+        prefetchInFlight = false;
+        tsvMaxFrame = -1;
         maxBoxX = 0;
         maxBoxY = 0;
         tsvTotalBoxes = 0;
@@ -737,6 +753,7 @@
           }
           if (x1 > maxBoxX) maxBoxX = x1;
           if (y1 > maxBoxY) maxBoxY = y1;
+          if (frame > tsvMaxFrame) tsvMaxFrame = frame;
 
           if (!cur || cur.frame !== frame) {
             // start is the byte offset of the frame's first box line; end is
@@ -871,10 +888,11 @@
       }
 
       // Phase 2: on-demand parsing. Returns the boxes of the given frame,
-      // parsing the frame's own lines plus CONTEXT_BEFORE frames before its
-      // first box line and CONTEXT_AFTER frames after its last one. The parsed
-      // boxes are cached per frame (LRU), so already-parsed regions are not
-      // re-parsed. Returns null when the frame has no boxes.
+      // parsing the frame's own lines plus CONTEXT_AFTER frames after its last
+      // one (a forward prefetch: the upcoming frames' boxes end up in the
+      // cache, so playing forward mostly hits it). The parsed boxes are cached
+      // per frame (LRU), so already-parsed regions are not re-parsed. Returns
+      // null when the frame has no boxes.
       function getFrameBoxes(frame) {
         if (!tsvCol || !tsvFile) return null;
         if (frameCache.has(frame)) {
@@ -887,28 +905,23 @@
         var entry = frameIndex.get(frame);
         if (!entry) return null;
 
-        // The frame's own lines are [start, end); the context extends CONTEXT_BEFORE
-        // frames before the first box line and CONTEXT_AFTER frames after the last one,
-        // clamped to the file bounds. The neighboring frames' boxes end up in the cache
-        // too, so stepping through the video mostly hits the cache.
+        // The frame's own lines are [start, end); the context extends
+        // CONTEXT_AFTER frames after the last one, clamped to the file bounds.
+        // The upcoming frames' boxes end up in the cache too, so playing
+        // forward mostly hits the cache.
         var from = entry.start;
         var to = entry.end;
 
-        // Find the start and end of the context by clamping to frame boundaries.
-        // The count-based clamp (tsvTotalFrames - 1) can end up below the requested
-        // frame for the last frames of a file, so never clamp below the frame itself.
-        var contextStartFrame = Math.max(0, frame - CONTEXT_BEFORE);
+        // Find the end of the context by clamping to frame boundaries. The
+        // count-based clamp (tsvTotalFrames - 1) can end up below the requested
+        // frame for the last frames of a file; the end > to guard below keeps
+        // the slice from shrinking in that case.
         var contextEndFrame = Math.min(frame + CONTEXT_AFTER, tsvTotalFrames - 1);
-        if (contextEndFrame < frame) contextEndFrame = frame;
 
-        // Get the actual byte offsets for the context frames
-        var contextStartEntry = frameIndex.get(contextStartFrame);
-        if (contextStartEntry) {
-          from = contextStartEntry.start;
-        }
-
+        // Get the actual byte offsets for the context end frame; only extend
+        // the slice forward, never shrink it below the frame's own end.
         var contextEndEntry = frameIndex.get(contextEndFrame);
-        if (contextEndEntry) {
+        if (contextEndEntry && contextEndEntry.end > to) {
           to = contextEndEntry.end;
         }
 
@@ -926,6 +939,7 @@
             var text = new TextDecoder("utf-8").decode(buf);
             var lines = text.split(tsvEol);
             var seen = new Set();
+            var maxFrame = -1;
             for (var r = 0; r < lines.length; r++) {
               var line = lines[r].trim();
               if (line === "") continue;
@@ -936,6 +950,7 @@
               // lines are contiguous), so skip them instead of duplicating boxes.
               if (frameCache.has(f) && !seen.has(f)) continue;
               seen.add(f);
+              if (f > maxFrame) maxFrame = f;
               if (!frameCache.has(f)) {
                 frameCache.set(f, [box]);
               } else {
@@ -946,6 +961,9 @@
             while (frameCache.size > FRAME_CACHE_MAX) {
               frameCache.delete(frameCache.keys().next().value);
             }
+            // The fill covered everything up to maxFrame, so the prefetch
+            // frontier moves there (a seek jump extends it the same way).
+            if (maxFrame > prefetchEnd) prefetchEnd = maxFrame;
             // Redraw so the freshly parsed boxes show up
             requestAnimationFrame(draw);
           })
@@ -954,6 +972,73 @@
             if (gen === tsvGen) pendingReads.delete(frame);
           });
         return null;
+      }
+
+      // Proactive prefetch: when the playhead gets within PREFETCH_MARGIN
+      // frames of the end of the cached region, read the next block of
+      // CONTEXT_AFTER frames ahead of time, so playback never has to wait for
+      // a slice read. The frontier (prefetchEnd) is the last frame covered by
+      // the most recent fill; a fill in getFrameBoxes advances it too, so a
+      // seek jump extends the frontier the same way.
+      function prefetchAhead(cur) {
+        if (!tsvCol || !tsvFile || prefetchInFlight) return;
+        if (cur + PREFETCH_MARGIN < prefetchEnd) return; // still covered
+
+        // Find the next frame with an entry after the frontier (frames without
+        // boxes are gaps and have no entry).
+        var next = prefetchEnd + 1;
+        while (next <= tsvMaxFrame && !frameIndex.has(next)) next++;
+        if (next > tsvMaxFrame) return; // nothing left to prefetch
+
+        var entry = frameIndex.get(next);
+        var from = entry.start;
+        var to = entry.end;
+        var contextEndFrame = Math.min(next + CONTEXT_AFTER, tsvTotalFrames - 1);
+        var contextEndEntry = frameIndex.get(contextEndFrame);
+        if (contextEndEntry && contextEndEntry.end > to) {
+          to = contextEndEntry.end;
+        }
+
+        prefetchInFlight = true;
+        var gen = tsvGen;
+        tsvFile
+          .slice(from, to)
+          .arrayBuffer()
+          .then(function (buf) {
+            if (gen !== tsvGen) return; // file was swapped while reading
+            var text = new TextDecoder("utf-8").decode(buf);
+            var lines = text.split(tsvEol);
+            var seen = new Set();
+            var maxFrame = -1;
+            for (var r = 0; r < lines.length; r++) {
+              var line = lines[r].trim();
+              if (line === "") continue;
+              var box = parseBoxLine(line, tsvCol);
+              if (!box) continue;
+              var f = parseInt(line.split("\t")[tsvCol.frame], 10);
+              // Frames already parsed by an earlier fill are complete (a frame's
+              // lines are contiguous), so skip them instead of duplicating boxes.
+              if (frameCache.has(f) && !seen.has(f)) continue;
+              seen.add(f);
+              if (f > maxFrame) maxFrame = f;
+              if (!frameCache.has(f)) {
+                frameCache.set(f, [box]);
+              } else {
+                frameCache.get(f).push(box);
+              }
+            }
+            // Evict the least recently used entry when the cache is full
+            while (frameCache.size > FRAME_CACHE_MAX) {
+              frameCache.delete(frameCache.keys().next().value);
+            }
+            if (maxFrame > prefetchEnd) prefetchEnd = maxFrame;
+            // Redraw so the freshly parsed boxes show up
+            requestAnimationFrame(draw);
+          })
+          .catch(function () {})
+          .then(function () {
+            if (gen === tsvGen) prefetchInFlight = false;
+          });
       }
 
       // Build the layer checkboxes from the columns of the loaded TSV. Every column
@@ -1027,6 +1112,11 @@
             else cur = overlayFrame;
             overlayFrame = cur;
           }
+
+          // Keep the cache filled ahead of the playhead: once the frontier
+          // (prefetchEnd) gets within PREFETCH_MARGIN frames, start reading
+          // the next block so playback never waits on a slice read.
+          prefetchAhead(cur);
 
           // Repaint the whole canvas every animation frame, always in this
           // order: clear, then video image, then boxes. Clearing AFTER drawing
