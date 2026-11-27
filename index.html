@@ -171,6 +171,7 @@
               <option value="10">10.0×</option>
             </select>
           </label>
+          <button id="save-png" type="button">Save PNG</button>
         </div>
       </div>
       <div id="layer-panel"></div>
@@ -760,6 +761,46 @@
       seek.addEventListener("input", function () {
         video.currentTime = parseFloat(seek.value);
         overlayFrame = Math.round(parseFloat(seek.value) * FPS + 1e-4);
+      });
+
+      // ----- PNG export -----
+      // Renders the current frame (video image + enabled overlays) into an
+      // offscreen canvas at the video's native resolution and downloads it as
+      // a PNG. The visible canvas is downscaled to fit the window, so the
+      // export re-renders at full resolution instead of capturing the screen.
+      var btnSavePng = document.getElementById("save-png");
+      btnSavePng.addEventListener("click", function () {
+        if (!video.videoWidth || !video.videoHeight) return;
+        var off = document.createElement("canvas");
+        off.width = video.videoWidth;
+        off.height = video.videoHeight;
+        var octx = off.getContext("2d");
+        octx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+        // Same overlay dispatch as draw(), but with the identity transform
+        // (no zoom/pan) so the export is the full frame. baseScale is passed
+        // as the scale so strokes/text keep their on-screen proportions
+        // (the draw functions divide by s to get a constant screen size).
+        var boxes = getFrameBoxes(overlayFrame);
+        if (boxes) {
+          var corr = appliedFactor();
+          for (var i = 0; i < boxes.length; i++) {
+            var b = boxes[i];
+            for (var d = 0; d < overlayDefs.length; d++) {
+              var def = overlayDefs[d];
+              var chk = overlayChk[def.key];
+              if (chk && chk.checked) def.draw(octx, b, corr, baseScale, def.color);
+            }
+          }
+        }
+        off.toBlob(function (blob) {
+          if (!blob) return;
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = "frame-" + overlayFrame + ".png";
+          a.click();
+          URL.revokeObjectURL(url);
+        });
       });
       // Arrow keys step one frame at a time while paused (logically, not just by
       // video.paused -- the element is also paused during high-speed stepping)
