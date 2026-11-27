@@ -370,8 +370,10 @@
       // ----- Video framerate (estimated from playback) -----
       // The <video> element does not expose the source framerate, so it is estimated
       // by counting the frames it actually renders during the first seconds of
-      // playback. Videos with a constant framerate give a good estimate; when the
-      // measurement is impossible or implausible, DEFAULT_FPS is kept.
+      // playback. Frames are counted per second of VIDEO time (not wall-clock time),
+      // so the playback speed does not skew the estimate. Videos with a constant
+      // framerate give a good estimate; when the measurement is impossible or
+      // implausible, DEFAULT_FPS is kept.
       var DEFAULT_FPS = 20;
       var FPS = DEFAULT_FPS;
       var fpsSource = "assumed"; // "video" once measured during playback
@@ -394,13 +396,15 @@
             // Playback started: start counting only now, so the pre-roll time
             // before the first rendered frame does not skew the estimate.
             if (q > 0) {
-              t0 = performance.now();
+              t0 = video.currentTime;
               f0 = q;
               phase = 1;
             }
-          } else if (performance.now() - t0 >= 5000) {
+          } else if (video.currentTime - t0 >= 5) {
             clearInterval(timer);
-            var fps = (q - f0) / ((performance.now() - t0) / 1000);
+            // Frames per second of video time: the playback speed cancels out,
+            // so the result is the source framerate regardless of playbackRate.
+            var fps = (q - f0) / (video.currentTime - t0);
             // Keep common framerates exact (20/24/25/30/...): a measured value
             // that close to such a rate is almost certainly that rate, and using
             // the exact value keeps the frame-to-time mapping from slowly
