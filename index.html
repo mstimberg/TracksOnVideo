@@ -188,6 +188,128 @@
       // that exist in the file get a checked, enabled checkbox.
       var overlayChk = {};
 
+      // Overlay feature definitions: one entry per optional overlay, with the
+      // checkbox label, an existence test against the resolved TSV columns, and
+      // the drawing function. Adding a new overlay type means adding one entry
+      // here plus its draw function.
+      var overlayDefs = [
+        {
+          key: "bbox",
+          label: "bounding boxes",
+          exists: function () {
+            return true;
+          },
+          draw: drawBbox,
+        },
+        {
+          key: "id",
+          label: "id",
+          exists: function (col) {
+            return col.id >= 0;
+          },
+          draw: drawId,
+        },
+        {
+          key: "conf",
+          label: "confidence",
+          exists: function (col) {
+            return col.conf >= 0;
+          },
+          draw: drawConf,
+        },
+        {
+          key: "xy",
+          label: "center",
+          exists: function (col) {
+            return col.px >= 0 && col.py >= 0;
+          },
+          draw: drawXy,
+        },
+        {
+          key: "ellipse",
+          label: "ellipse",
+          exists: function (col) {
+            return col.angle >= 0 && col.len >= 0 && col.hgt >= 0;
+          },
+          draw: drawEllipse,
+        },
+      ];
+
+      // Drawing functions for the overlay features. Each receives the canvas
+      // context, the box, the coordinate correction factor, and the current
+      // scale; it sets its own style and returns early when the box lacks the
+      // columns it needs.
+      function drawBbox(ctx, b, corr, s) {
+        ctx.strokeStyle = "#0033cc"; // dark blueish overlay
+        ctx.lineWidth = 2 / s; // ~2px on screen, at any zoom level
+        ctx.strokeRect(
+          b.x * corr,
+          b.y * corr,
+          (b.x1 - b.x) * corr,
+          (b.y1 - b.y) * corr,
+        );
+      }
+
+      // Ellipse from optional angle/length/width columns (angle in radians),
+      // centered on the bounding box; length/width are corrected like the box
+      // coordinates. The angle is interpreted relative to the image vertical
+      // (row axis). The major axis (length) is drawn along angle + PI/2.
+      function drawEllipse(ctx, b, corr, s) {
+        if (
+          b.angle === undefined ||
+          b.len === undefined ||
+          b.hgt === undefined ||
+          b.len <= 0 ||
+          b.hgt <= 0
+        ) {
+          return;
+        }
+        ctx.strokeStyle = "#0033cc";
+        ctx.lineWidth = 2 / s;
+        ctx.beginPath();
+        ctx.ellipse(
+          ((b.x + b.x1) / 2) * corr,
+          ((b.y + b.y1) / 2) * corr,
+          (b.len / 2) * corr,
+          (b.hgt / 2) * corr,
+          b.angle + Math.PI / 2,
+          0,
+          2 * Math.PI,
+        );
+        ctx.stroke();
+      }
+
+      // Optional dot at the x/y column position (yellowish, the complement of
+      // the dark blue overlay), constant size on screen.
+      function drawXy(ctx, b, corr, s) {
+        if (b.px === undefined || b.py === undefined) return;
+        ctx.fillStyle = "#ffcc00";
+        ctx.beginPath();
+        ctx.arc(b.px * corr, b.py * corr, 3 / s, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+
+      // Optional labels: id (integer) above the top-right corner, conf (two
+      // decimals) below the bottom-right corner of the box. Font size divided
+      // by s keeps the text at a constant size on screen at any zoom level.
+      function drawId(ctx, b, corr, s) {
+        if (b.id === undefined) return;
+        ctx.fillStyle = "#0033cc";
+        ctx.font = 18 / s + "px sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(String(Math.round(b.id)), b.x1 * corr, b.y * corr);
+      }
+
+      function drawConf(ctx, b, corr, s) {
+        if (b.conf === undefined) return;
+        ctx.fillStyle = "#0033cc";
+        ctx.font = 18 / s + "px sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(b.conf.toFixed(2), b.x1 * corr, b.y1 * corr);
+      }
+
       // Index of the loaded TSV: frame number -> {start, end, boxCount}, where
       // start/end are byte offsets of the frame's first box line and just past
       // its last box line. Built incrementally by the streaming index pass
@@ -1053,28 +1175,19 @@
         var title = document.createElement("div");
         title.textContent = "Overlay features";
         panelEl.appendChild(title);
-        var defs = [
-          { key: "bbox", label: "bounding boxes", exists: true },
-          { key: "id", label: "id", exists: col.id >= 0 },
-          { key: "conf", label: "confidence", exists: col.conf >= 0 },
-          { key: "xy", label: "center", exists: col.px >= 0 && col.py >= 0 },
-          {
-            key: "ellipse",
-            label: "ellipse",
-            exists: col.angle >= 0 && col.len >= 0 && col.hgt >= 0,
-          },
-        ];
-        for (var i = 0; i < defs.length; i++) {
+        for (var i = 0; i < overlayDefs.length; i++) {
+          var def = overlayDefs[i];
+          var exists = def.exists(col);
           var cb = document.createElement("input");
           cb.type = "checkbox";
-          cb.checked = defs[i].exists; // existing columns are on by default
-          cb.disabled = !defs[i].exists;
+          cb.checked = exists; // existing columns are on by default
+          cb.disabled = !exists;
           var label = document.createElement("label");
           label.appendChild(cb);
-          label.appendChild(document.createTextNode(" " + defs[i].label));
+          label.appendChild(document.createTextNode(" " + def.label));
           panelEl.appendChild(label);
           panelEl.appendChild(document.createElement("br"));
-          overlayChk[defs[i].key] = cb;
+          overlayChk[def.key] = cb;
         }
       }
 
@@ -1140,86 +1253,14 @@
           if (boxes && video.videoWidth > 0) {
             // Coordinates corrected for e.g. micrometers (still in native pixels)
             var corr = appliedFactor();
-            ctx.strokeStyle = "#0033cc"; // dark blueish overlay
-            ctx.lineWidth = 2 / s; // ~2px on screen, at any zoom level
             for (var i = 0; i < boxes.length; i++) {
               var b = boxes[i];
-              if (overlayChk.bbox && overlayChk.bbox.checked) {
-                ctx.strokeRect(
-                  b.x * corr,
-                  b.y * corr,
-                  (b.x1 - b.x) * corr,
-                  (b.y1 - b.y) * corr,
-                );
-              }
-
-              // Ellipse from optional angle/length/width columns (angle in
-              // radians), centered on the bounding box; length/width are
-              // corrected like the box coordinates. The angle is interpreted
-              // relative to the image vertical (row axis). The major axis
-              // (length) is drawn along angle + PI/2.
-              if (
-                overlayChk.ellipse &&
-                overlayChk.ellipse.checked &&
-                b.angle !== undefined &&
-                b.len !== undefined &&
-                b.hgt !== undefined &&
-                b.len > 0 &&
-                b.hgt > 0
-              ) {
-                ctx.beginPath();
-                ctx.ellipse(
-                  ((b.x + b.x1) / 2) * corr,
-                  ((b.y + b.y1) / 2) * corr,
-                  (b.len / 2) * corr,
-                  (b.hgt / 2) * corr,
-                  b.angle + Math.PI / 2,
-                  0,
-                  2 * Math.PI,
-                );
-                ctx.stroke();
-              }
-
-              // Optional dot at the x/y column position (yellowish, the
-              // complement of the dark blue overlay), constant size on screen.
-              if (
-                overlayChk.xy &&
-                overlayChk.xy.checked &&
-                b.px !== undefined &&
-                b.py !== undefined
-              ) {
-                ctx.fillStyle = "#ffcc00";
-                ctx.beginPath();
-                ctx.arc(b.px * corr, b.py * corr, 3 / s, 0, 2 * Math.PI);
-                ctx.fill();
-              }
-
-              // Optional labels: id (integer) above the top-right corner,
-              // conf (two decimals) below the bottom-right corner of the box.
-              // Font size divided by s keeps the text at a constant size on
-              // screen at any zoom level.
-              var fs = 18 / s;
-              if (
-                overlayChk.id &&
-                overlayChk.id.checked &&
-                b.id !== undefined
-              ) {
-                ctx.fillStyle = "#0033cc";
-                ctx.font = fs + "px sans-serif";
-                ctx.textAlign = "left";
-                ctx.textBaseline = "bottom";
-                ctx.fillText(String(Math.round(b.id)), b.x1 * corr, b.y * corr);
-              }
-              if (
-                overlayChk.conf &&
-                overlayChk.conf.checked &&
-                b.conf !== undefined
-              ) {
-                ctx.fillStyle = "#0033cc";
-                ctx.font = fs + "px sans-serif";
-                ctx.textAlign = "left";
-                ctx.textBaseline = "top";
-                ctx.fillText(b.conf.toFixed(2), b.x1 * corr, b.y1 * corr);
+              // Draw each enabled overlay feature; the draw functions set their
+              // own style and skip boxes that lack the needed columns.
+              for (var d = 0; d < overlayDefs.length; d++) {
+                var def = overlayDefs[d];
+                var chk = overlayChk[def.key];
+                if (chk && chk.checked) def.draw(ctx, b, corr, s);
               }
             }
           }
