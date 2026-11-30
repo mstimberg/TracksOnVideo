@@ -14,6 +14,15 @@
         margin: 16px;
         color: #222;
       }
+      h1 {
+        font-size: 1.25em;
+        margin-bottom: 0.5em;
+      }
+      p {
+        margin-top: 0.5em;
+        margin-bottom: 0.5em;
+        color: #444;
+      }
       #header {
         display: flex;
         align-items: center;
@@ -106,6 +115,8 @@
     </style>
   </head>
   <body>
+    <h1>Overlay video with tracks</h1>
+    <p>Client-side video player that overlays cell tracking data &ndash; no file leaves the browser.</p>
     <div id="header">
       <input type="file" id="video-file" accept="video/*" />
       <!-- The overlay can only be loaded after a video, so it starts disabled
@@ -116,7 +127,7 @@
         accept=".tsv,.txt,text/tab-separated-values"
         disabled
       />
-      <span>Coordinate scale factor (e.g. 5 = 5&micro;m per pixel):</span>
+      <span>Scale factor (&micro;m/pixel):</span>
       <input
         type="number"
         id="scale-factor"
@@ -395,7 +406,7 @@
         var canvasTop = canvas.getBoundingClientRect().top;
         var controlsH = controlsEl.getBoundingClientRect().height;
         var panelW = panelEl.getBoundingClientRect().width;
-        maxH -= canvasTop + controlsH + 8; // 8px margin
+        maxH -= canvasTop + controlsH + 24; // 24px margin
         maxW -= panelW + 16; // toggle panel + margin + canvas border + breathing
         var scale = Math.min(
           1,
