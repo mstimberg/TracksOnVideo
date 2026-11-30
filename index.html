@@ -508,7 +508,8 @@
           fpsSource = "assumed";
           measureFps();
           playing = true;
-          syncMode();
+          video.playbackRate = currentSpeed();
+          video.play().catch(function () {});
           btnPlay.textContent = "Pause";
           statusEl.textContent = "Video: " + file.name + " (loading...)";
         });
@@ -664,13 +665,7 @@
       var seek = document.getElementById("seek");
       var timeLabel = document.getElementById("time-label");
 
-      // Playback speed. Browsers clamp video.playbackRate to roughly 16x at most, so
-      // speeds above NATIVE_MAX are driven by stepping currentTime on a paused
-      // element instead (see draw()), which skips frames on purpose.
-      var NATIVE_MAX = 16;
-      var playing = false; // user's play/pause intent (differs from video.paused
-      // in high-speed mode, where the element stays paused)
-      var lastStepAt = 0; // wall-clock baseline for the manual time stepping
+      var playing = false;
       var speedEl = document.getElementById("speed");
 
       function currentSpeed() {
@@ -687,25 +682,11 @@
         if (w > 0) btnPlay.style.minWidth = w + "px";
       }
 
-      // Decide how playback is driven and make the element match: natively via
-      // playbackRate for normal speeds, or paused + manual stepping above NATIVE_MAX.
-      function syncMode() {
-        if (!playing) return;
-        var sp = currentSpeed();
-        video.playbackRate = Math.min(sp, NATIVE_MAX);
-        if (sp > NATIVE_MAX) {
-          video.pause(); // draw() steps currentTime instead
-        } else {
-          video.play().catch(function () {});
-        }
-        lastStepAt = 0;
-      }
-
       function setPlaying(on) {
         playing = on;
-        lastStepAt = 0;
         if (on) {
-          syncMode();
+          video.playbackRate = currentSpeed();
+          video.play().catch(function () {});
         } else {
           video.pause();
         }
@@ -714,7 +695,10 @@
       }
 
       speedEl.addEventListener("change", function () {
-        syncMode();
+        if (playing) {
+          video.playbackRate = currentSpeed();
+          video.play().catch(function () {});
+        }
         updateStatus();
       });
 
@@ -1378,29 +1362,11 @@
 
       // ----- Rendering: video + boxes in the same canvas, same scaling -----
       function draw() {
-        // Speeds above NATIVE_MAX are driven by advancing currentTime on the paused
-        // element. This skips frames on purpose; the canvas still redraws at the
-        // display rate. The overlay always stays in sync because it follows
-        // video.currentTime below.
-        if (playing && isFinite(video.duration) && video.duration > 0) {
-          var sp = currentSpeed();
-          if (sp > NATIVE_MAX) {
-            if (!video.paused) video.pause();
-            var now = performance.now() / 1000;
-            if (!lastStepAt) lastStepAt = now;
-            var dt = Math.min(now - lastStepAt, 1); // no runaway jump after tab switch
-            lastStepAt = now;
-            var nxt = video.currentTime + dt * sp;
-            if (nxt >= video.duration) nxt = nxt % video.duration; // keep looping
-            video.currentTime = nxt;
-          }
-        }
         if (video.readyState >= 2 && canvas.width > 0) {
           // While paused, show the exact frame we stepped/searched to. This keeps
           // the overlay stable during seeks, where video.currentTime can jitter.
-          // While playing (natively or stepped), follow currentTime and remember it
-          // in overlayFrame so stepping right after pausing starts from the right
-          // place.
+          // While playing, follow currentTime and remember it in overlayFrame so
+          // stepping right after pausing starts from the right place.
           var cur;
           if (!playing) {
             cur = overlayFrame;
