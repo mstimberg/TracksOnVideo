@@ -418,6 +418,7 @@
         baseScale = scale; // zoom is relative to this base "fit whole video" scale
         clampPan(); // the canvas size changed, so the valid pan range changed too
         updateStatus();
+        requestDraw(); // the canvas was resized (and cleared), so repaint
       }
       window.addEventListener("resize", fitCanvas);
       window.addEventListener("resize", fixPlayButtonWidth);
@@ -463,6 +464,7 @@
       // overlay and the status line.
       scaleFactorEl.addEventListener("input", function () {
         updateStatus();
+        requestDraw(); // the factor is applied at draw time
       });
 
       // ----- Video loading (streamed via blob URL, not loaded fully into memory) -----
@@ -510,6 +512,7 @@
           playing = true;
           video.playbackRate = currentSpeed();
           video.play().catch(function () {});
+          requestDraw(); // start the draw loop
           btnPlay.textContent = "Pause";
           statusEl.textContent = "Video: " + file.name + " (loading...)";
         });
@@ -600,6 +603,7 @@
         view.zoom = s;
         clampPan();
         updateStatus();
+        requestDraw();
       }
 
       var pointerDown = false;
@@ -625,6 +629,7 @@
           view.panX += dx;
           view.panY += dy;
           clampPan();
+          requestDraw();
           lastX = e.offsetX;
           lastY = e.offsetY;
         }
@@ -655,6 +660,7 @@
         view.panX = 0;
         view.panY = 0;
         updateStatus();
+        requestDraw();
       });
 
       // ----- Video controls -----
@@ -687,6 +693,7 @@
         if (on) {
           video.playbackRate = currentSpeed();
           video.play().catch(function () {});
+          requestDraw(); // start the draw loop
         } else {
           video.pause();
         }
@@ -726,11 +733,17 @@
         f = Math.max(0, Math.min(f, maxF));
         overlayFrame = f;
         video.currentTime = f / FPS;
+        requestDraw();
       }
 
       video.addEventListener("durationchange", function () {
         if (isFinite(video.duration)) seek.max = video.duration;
       });
+      // While paused the draw loop is stopped, so repaint when the video
+      // itself changes: a seek completes (new frame decoded) or the first
+      // frame becomes available after loading.
+      video.addEventListener("seeked", requestDraw);
+      video.addEventListener("loadeddata", requestDraw);
       video.addEventListener("timeupdate", function () {
         if (video.duration > 0) seek.value = video.currentTime;
         timeLabel.textContent =
@@ -756,6 +769,7 @@
       seek.addEventListener("input", function () {
         video.currentTime = parseFloat(seek.value);
         overlayFrame = Math.round(parseFloat(seek.value) * FPS + 1e-4);
+        requestDraw();
       });
 
       // ----- PNG export -----
@@ -1233,7 +1247,7 @@
             // frontier moves there (a seek jump extends it the same way).
             if (maxFrame > prefetchEnd) prefetchEnd = maxFrame;
             // Redraw so the freshly parsed boxes show up
-            requestAnimationFrame(draw);
+            requestDraw();
           })
           .catch(function () {})
           .then(function () {
@@ -1301,7 +1315,7 @@
             }
             if (maxFrame > prefetchEnd) prefetchEnd = maxFrame;
             // Redraw so the freshly parsed boxes show up
-            requestAnimationFrame(draw);
+            requestDraw();
           })
           .catch(function () {})
           .then(function () {
@@ -1326,6 +1340,7 @@
           cb.type = "checkbox";
           cb.checked = exists; // existing columns are on by default
           cb.disabled = !exists;
+          cb.addEventListener("change", requestDraw);
           var label = document.createElement("label");
           label.appendChild(cb);
           label.appendChild(document.createTextNode(" " + def.label));
@@ -1349,7 +1364,7 @@
             colorInput.addEventListener("input", function () {
               def.color = colorInput.value;
               swatch.style.background = def.color;
-              requestAnimationFrame(draw);
+              requestDraw();
             });
           })(def, swatch, colorInput);
           label.appendChild(swatch);
@@ -1361,7 +1376,20 @@
       }
 
       // ----- Rendering: video + boxes in the same canvas, same scaling -----
+      // The draw loop only runs while playing (the video changes every frame).
+      // While paused the canvas is static, so draw() is invoked on demand via
+      // requestDraw() whenever something visible changes (seek, zoom/pan, layer
+      // toggles, TSV fills, ...). requestDraw() coalesces those requests into a
+      // single animation frame.
+      var drawRequested = false;
+      function requestDraw() {
+        if (drawRequested) return;
+        drawRequested = true;
+        requestAnimationFrame(draw);
+      }
+
       function draw() {
+        drawRequested = false;
         if (video.readyState >= 2 && canvas.width > 0) {
           // While paused, show the exact frame we stepped/searched to. This keeps
           // the overlay stable during seeks, where video.currentTime can jitter.
@@ -1416,9 +1444,11 @@
             }
           }
         }
-        requestAnimationFrame(draw);
+        // Keep the loop alive while playing; when paused, stop and wait for
+        // the next requestDraw().
+        if (playing) requestAnimationFrame(draw);
       }
-      requestAnimationFrame(draw);
+      requestDraw(); // initial paint once the video has loaded
     </script>
   </body>
 </html>
