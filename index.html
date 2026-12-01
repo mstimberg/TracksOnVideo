@@ -365,7 +365,11 @@
       var frameIndex = new Map();
       // Cache of parsed boxes, keyed by frame, LRU-evicted at FRAME_CACHE_MAX.
       var frameCache = new Map();
-      var FRAME_CACHE_MAX = 120;
+      // Cache of parsed boxes, keyed by frame, LRU-evicted at FRAME_CACHE_MAX.
+      // Sized so a 60-frame context fill plus the 30-frame prefetch margin
+      // never evicts frames near the playhead (120 left only ~30 frames of
+      // slack behind the playhead, so fills evicted upcoming frames).
+      var FRAME_CACHE_MAX = 240;
       // Frames whose on-demand slice read is currently in flight; a second
       // getFrameBoxes call for the same frame does not start a duplicate read.
       var pendingReads = new Set();
@@ -406,6 +410,10 @@
       // Frame whose boxes are shown in the overlay while the video is paused.
       // While playing, the overlay follows video.currentTime instead.
       var overlayFrame = 0;
+      // Boxes of the last successfully drawn frame. While playing, a cache
+      // miss (async read in flight) draws these instead of nothing, so the
+      // overlay never blinks; see draw().
+      var lastBoxes = null;
 
       // Zoom/pan view state. Rendering uses: screen = native * (baseScale * zoom) + pan
       var baseScale = 1;
@@ -511,6 +519,7 @@
           maxBoxX = 0;
           maxBoxY = 0;
           overlayFrame = 0;
+          lastBoxes = null;
           panelEl.textContent = "";
           overlayChk = {};
           tsvFileEl.value = "";
@@ -530,6 +539,7 @@
           playing = true;
           video.playbackRate = currentSpeed();
           video.play().catch(function () {});
+          rVfcArmed = false; // the previous media's callback (if any) is gone
           requestDraw(); // start the draw loop
           btnPlay.textContent = "Pause";
           statusEl.textContent = "Video: " + file.name + " (loading...)";
@@ -714,6 +724,7 @@
           requestDraw(); // start the draw loop
         } else {
           video.pause();
+          rVfcArmed = false; // no callback is pending anymore; the loop stops
         }
         btnPlay.textContent = on ? "Pause" : "Play";
         updateStatus();
@@ -760,7 +771,12 @@
       // While paused the draw loop is stopped, so repaint when the video
       // itself changes: a seek completes (new frame decoded) or the first
       // frame becomes available after loading.
-      video.addEventListener("seeked", requestDraw);
+      video.addEventListener("seeked", function () {
+        // A seek can jump far from the last drawn frame; drawing the previous
+        // frame's boxes there would be wrong, so forget them.
+        lastBoxes = null;
+        requestDraw();
+      });
       video.addEventListener("loadeddata", requestDraw);
       video.addEventListener("timeupdate", function () {
         if (video.duration > 0) seek.value = video.currentTime;
@@ -1248,14 +1264,24 @@
               var f = parseInt(line.split("\t")[tsvCol.frame], 10);
               // Frames already parsed by an earlier fill are complete (a frame's
               // lines are contiguous), so skip them instead of duplicating boxes.
-              if (frameCache.has(f) && !seen.has(f)) continue;
+              // Refresh their LRU position though: fills cover the region right
+              // ahead of the playhead, and without a refresh those frames would
+              // be the next eviction candidates even though playback is about
+              // to need them.
+              if (frameCache.has(f)) {
+                if (!seen.has(f)) {
+                  var cached = frameCache.get(f);
+                  frameCache.delete(f);
+                  frameCache.set(f, cached);
+                } else {
+                  // This fill already added the frame's first line; append the rest.
+                  frameCache.get(f).push(box);
+                }
+                continue;
+              }
               seen.add(f);
               if (f > maxFrame) maxFrame = f;
-              if (!frameCache.has(f)) {
-                frameCache.set(f, [box]);
-              } else {
-                frameCache.get(f).push(box);
-              }
+              frameCache.set(f, [box]);
             }
             // Evict the least recently used entry when the cache is full
             while (frameCache.size > FRAME_CACHE_MAX) {
@@ -1318,14 +1344,24 @@
               var f = parseInt(line.split("\t")[tsvCol.frame], 10);
               // Frames already parsed by an earlier fill are complete (a frame's
               // lines are contiguous), so skip them instead of duplicating boxes.
-              if (frameCache.has(f) && !seen.has(f)) continue;
+              // Refresh their LRU position though: fills cover the region right
+              // ahead of the playhead, and without a refresh those frames would
+              // be the next eviction candidates even though playback is about
+              // to need them.
+              if (frameCache.has(f)) {
+                if (!seen.has(f)) {
+                  var cached = frameCache.get(f);
+                  frameCache.delete(f);
+                  frameCache.set(f, cached);
+                } else {
+                  // This fill already added the frame's first line; append the rest.
+                  frameCache.get(f).push(box);
+                }
+                continue;
+              }
               seen.add(f);
               if (f > maxFrame) maxFrame = f;
-              if (!frameCache.has(f)) {
-                frameCache.set(f, [box]);
-              } else {
-                frameCache.get(f).push(box);
-              }
+              frameCache.set(f, [box]);
             }
             // Evict the least recently used entry when the cache is full
             while (frameCache.size > FRAME_CACHE_MAX) {
@@ -1403,14 +1439,27 @@
       // fills, ...). requestDraw() coalesces those requests into a single
       // animation frame.
       var drawRequested = false;
+      // True while the rVFC draw loop is armed: a one-shot callback is
+      // registered and will fire on the next presented video frame. While
+      // playing, requestDraw() is a no-op when the loop is armed — the next
+      // video frame redraws anyway, and scheduling an extra rAF draw would
+      // re-register a second rVFC callback (they are one-shot, so pending
+      // callbacks multiply and the same frame gets drawn many times, which
+      // is what made cache misses blink).
+      var rVfcArmed = false;
       function requestDraw() {
         if (drawRequested) return;
         drawRequested = true;
+        if (playing && video.requestVideoFrameCallback && rVfcArmed) {
+          drawRequested = false; // the armed rVFC draw will repaint
+          return;
+        }
         requestAnimationFrame(draw);
       }
 
       function draw() {
         drawRequested = false;
+        rVfcArmed = false; // the armed callback (if any) is firing now
         if (video.readyState >= 2 && canvas.width > 0) {
           // While paused, show the exact frame we stepped/searched to. This keeps
           // the overlay stable during seeks, where video.currentTime can jitter.
@@ -1446,7 +1495,17 @@
           ctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
 
           var boxes = getFrameBoxes(cur);
+          // Cache miss while playing: the slice read for this frame is in
+          // flight, so its boxes are not parsed yet. Draw the previous frame's
+          // boxes instead of nothing — one frame of staleness is imperceptible,
+          // a blink is not. The freshly parsed boxes show up on the next video
+          // frame. (Paused draws skip this: after a far seek, stale boxes from
+          // a different position would be a visible mismatch.)
+          if (boxes === null && playing && lastBoxes) {
+            boxes = lastBoxes;
+          }
           if (boxes && video.videoWidth > 0) {
+            lastBoxes = boxes;
             // Coordinates corrected for e.g. micrometers (still in native pixels)
             var corr = appliedFactor();
             // Draw each enabled overlay feature in its configured color: set the
@@ -1467,8 +1526,12 @@
         // frame. The callback is one-shot, so it must be re-registered here.
         // When paused, stop and wait for the next requestDraw().
         if (playing) {
-          if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(draw);
-          else requestAnimationFrame(draw); // fallback for browsers without it
+          if (video.requestVideoFrameCallback) {
+            rVfcArmed = true;
+            video.requestVideoFrameCallback(draw);
+          } else {
+            requestAnimationFrame(draw); // fallback for browsers without it
+          }
         }
       }
       requestDraw(); // initial paint once the video has loaded
