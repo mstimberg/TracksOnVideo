@@ -203,6 +203,19 @@
         var v = parseFloat(scaleFactorEl.value);
         return isFinite(v) && v > 0 ? 1 / v : 1;
       }
+
+      // The TSV filename encodes the video's framerate, e.g.
+      // "tracking_linked_20.0_fps_1_um.tsv.gz" means 20 fps. The "fps" part is
+      // hardcoded, preceded by a number and separated with an underscore; nothing
+      // else about the name is assumed. Set by parseTsvFilename when a TSV is
+      // loaded; the initial value only applies before that.
+      var tsvFps = 20;
+      function parseTsvFilename(name) {
+        var m = /_([0-9.]+)_fps_([0-9.]+)_um/.exec(name);
+        if (m) {
+          tsvFps = parseFloat(m[1]);
+        }
+      }
       var statusEl = document.getElementById("status");
       var panelEl = document.getElementById("layer-panel");
       var stageArea = document.getElementById("stage-area");
@@ -462,9 +475,10 @@
           scaleFactorEl.value,
         )}) | speed ${currentSpeed().toFixed(2)}x | zoom ${view.zoom.toFixed(
           2,
-        )}x | fps ${FPS.toFixed(1)}${
-          fpsSource === "video" ? " (measured)" : " (assumed)"
-        }`;
+        )}x`;
+        if (tsvTotalFrames) {
+          text += ` | fps ${tsvFps.toFixed(1)}`;
+        }
         statusEl.textContent = text;
         // If the corrected box coordinates still reach beyond the video frame, the
         // scale factor is definitely too low (typically still at its default 1).
@@ -533,9 +547,7 @@
           controlsEl.style.display = "flex"; // the controls row reveals the player
           stageArea.style.display = "flex"; // no black placeholder before a video is chosen
           fixPlayButtonWidth(); // measure with the controls visible (offsetWidth)
-          FPS = DEFAULT_FPS; // the previous video's fps may differ; re-measure
-          fpsSource = "assumed";
-          measureFps();
+          tsvFps = 20; // the new TSV (if any) sets this from its filename
           playing = true;
           video.playbackRate = currentSpeed();
           video.play().catch(function () {});
@@ -548,64 +560,6 @@
       video.addEventListener("error", function () {
         statusEl.textContent = "Error loading video: " + video.error;
       });
-
-      // ----- Video framerate (estimated from playback) -----
-      // The <video> element does not expose the source framerate, so it is estimated
-      // by counting the frames it actually renders during the first seconds of
-      // playback. Frames are counted per second of VIDEO time (not wall-clock time),
-      // so the playback speed does not skew the estimate. Videos with a constant
-      // framerate give a good estimate; when the measurement is impossible or
-      // implausible, DEFAULT_FPS is kept.
-      var DEFAULT_FPS = 20;
-      var FPS = DEFAULT_FPS;
-      var fpsSource = "assumed"; // "video" once measured during playback
-      var measureSeq = 0; // only the most recent measurement may write FPS
-
-      function measureFps() {
-        if (!video.getVideoPlaybackQuality) return;
-        measureSeq++;
-        var my = measureSeq,
-          phase = 0,
-          t0 = 0,
-          f0 = 0;
-        var timer = setInterval(function () {
-          if (my !== measureSeq) {
-            clearInterval(timer);
-            return;
-          }
-          var q = video.getVideoPlaybackQuality().totalVideoFrames;
-          if (phase === 0) {
-            // Playback started: start counting only now, so the pre-roll time
-            // before the first rendered frame does not skew the estimate.
-            if (q > 0) {
-              t0 = video.currentTime;
-              f0 = q;
-              phase = 1;
-            }
-          } else if (video.currentTime - t0 >= 5) {
-            clearInterval(timer);
-            // Frames per second of video time: the playback speed cancels out,
-            // so the result is the source framerate regardless of playbackRate.
-            var fps = (q - f0) / (video.currentTime - t0);
-            // Keep common framerates exact (20/24/25/30/...): a measured value
-            // that close to such a rate is almost certainly that rate, and using
-            // the exact value keeps the frame-to-time mapping from slowly
-            // drifting (which would show up as boxes lagging or jumping).
-            var grid = [15, 20, 24, 25, 30, 48, 50, 60];
-            for (var i = 0; i < grid.length; i++) {
-              if (Math.abs(fps - grid[i]) / grid[i] < 0.015) {
-                fps = grid[i];
-                break;
-              }
-            }
-            if (fps >= 1 && fps <= 500) {
-              FPS = Math.round(fps * 100) / 100;
-              fpsSource = "video";
-            }
-            updateStatus();
-          }
-        }, 250);
-      }
 
       // ----- Zoom / pan -----
       // The video image and the box overlay are drawn with the SAME canvas transform
@@ -746,22 +700,22 @@
 
       // Same frame indexed as used to look up boxes (see draw())
       function currentFrame() {
-        return Math.round(video.currentTime * FPS + 1e-4);
+        return Math.round(video.currentTime * tsvFps + 1e-4);
       }
 
-      // Total number of frames in the loaded video at the assumed FPS
+      // Total number of frames in the loaded video at the TSV's fps
       function totalFrames() {
-        return isFinite(video.duration) ? Math.floor(video.duration * FPS) : 0;
+        return isFinite(video.duration) ? Math.floor(video.duration * tsvFps) : 0;
       }
 
       function gotoFrame(f) {
         setPlaying(false);
         var maxF = isFinite(video.duration)
-          ? Math.floor(video.duration * FPS)
+          ? Math.floor(video.duration * tsvFps)
           : Infinity;
         f = Math.max(0, Math.min(f, maxF));
         overlayFrame = f;
-        video.currentTime = f / FPS;
+        video.currentTime = f / tsvFps;
         requestDraw();
       }
 
@@ -802,7 +756,7 @@
       });
       seek.addEventListener("input", function () {
         video.currentTime = parseFloat(seek.value);
-        overlayFrame = Math.round(parseFloat(seek.value) * FPS + 1e-4);
+        overlayFrame = Math.round(parseFloat(seek.value) * tsvFps + 1e-4);
         requestDraw();
       });
 
@@ -866,6 +820,7 @@
       tsvFileEl.addEventListener("change", function (e) {
         var file = e.target.files[0];
         if (!file) return;
+        parseTsvFilename(file.name);
         indexTsv(file);
       });
 
@@ -1477,9 +1432,9 @@
           if (!playing) {
             cur = overlayFrame;
           } else {
-            var f = Math.round(video.currentTime * FPS + 1e-4);
-            // On frame boundaries currentTime jitters slightly, and the measured
-            // FPS is only approximate, so the computed frame can briefly flicker
+            var f = Math.round(video.currentTime * tsvFps + 1e-4);
+            // On frame boundaries currentTime jitters slightly, and the TSV's
+            // fps is only approximate, so the computed frame can briefly flicker
             // one frame backward. Never step back while playing; real backward
             // moves (seek slider, loop wrap) are larger than one frame.
             if (f >= overlayFrame || overlayFrame - f > 1) cur = f;
