@@ -824,14 +824,22 @@
         // as the scale so strokes/text keep their on-screen proportions
         // (the draw functions divide by s to get a constant screen size).
         var boxes = getFrameBoxes(overlayFrame);
+        // Cache miss: the slice read for this frame is in flight, so its boxes
+        // are not parsed yet. Fall back to the last successfully drawn frame's
+        // boxes (same as draw() does while playing) so the export still has an
+        // overlay.
+        if (boxes === null && lastBoxes) {
+          boxes = lastBoxes;
+        }
         if (boxes) {
           var corr = appliedFactor();
-          for (var i = 0; i < boxes.length; i++) {
-            var b = boxes[i];
-            for (var d = 0; d < overlayDefs.length; d++) {
-              var def = overlayDefs[d];
-              var chk = overlayChk[def.key];
-              if (chk && chk.checked) def.draw(octx, b, corr, baseScale, def.color);
+          for (var d = 0; d < overlayDefs.length; d++) {
+            var def = overlayDefs[d];
+            var chk = overlayChk[def.key];
+            if (!chk || !chk.checked) continue;
+            def.style(octx, baseScale, def.color);
+            for (var i = 0; i < boxes.length; i++) {
+              def.draw(octx, boxes[i], corr, baseScale);
             }
           }
         }
