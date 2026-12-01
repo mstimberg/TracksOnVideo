@@ -432,7 +432,7 @@
         var canvasTop = canvas.getBoundingClientRect().top;
         var controlsH = controlsEl.getBoundingClientRect().height;
         var panelW = panelEl.getBoundingClientRect().width;
-        maxH -= canvasTop + controlsH + 24; // 24px margin
+        maxH -= canvasTop + controlsH + 32; // 32px margin
         maxW -= panelW + 16; // toggle panel + margin + canvas border + breathing
         var scale = Math.min(
           1,
