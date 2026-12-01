@@ -193,7 +193,7 @@
 
       var video = document.getElementById("video");
       var canvas = document.getElementById("stage");
-      var ctx = canvas.getContext("2d");
+      var ctx = canvas.getContext("2d", { alpha: false });
       var scaleFactorEl = document.getElementById("scale-factor");
       var tsvFileEl = document.getElementById("tsv-file");
 
@@ -211,10 +211,11 @@
       var overlayChk = {};
 
       // Overlay feature definitions: one entry per optional overlay, with the
-      // checkbox label, an existence test against the resolved TSV columns, the
-      // drawing function, and the color used by that function (changeable via
-      // the color swatch next to the checkbox). Adding a new overlay type means
-      // adding one entry here plus its draw function.
+      // checkbox label, an existence test against the resolved TSV columns, a
+      // style function (canvas state, set once per feature per frame) and a
+      // draw function (per box), plus the color used by that feature
+      // (changeable via the color swatch next to the checkbox). Adding a new
+      // overlay type means adding one entry here plus its style/draw functions.
       var overlayDefs = [
         {
           key: "bbox",
@@ -223,6 +224,7 @@
           exists: function () {
             return true;
           },
+          style: styleBbox,
           draw: drawBbox,
         },
         {
@@ -232,6 +234,7 @@
           exists: function (col) {
             return col.id >= 0;
           },
+          style: styleId,
           draw: drawId,
         },
         {
@@ -241,6 +244,7 @@
           exists: function (col) {
             return col.conf >= 0;
           },
+          style: styleConf,
           draw: drawConf,
         },
         {
@@ -250,6 +254,7 @@
           exists: function (col) {
             return col.px >= 0 && col.py >= 0;
           },
+          style: styleXy,
           draw: drawXy,
         },
         {
@@ -259,17 +264,22 @@
           exists: function (col) {
             return col.angle >= 0 && col.len >= 0 && col.hgt >= 0;
           },
+          style: styleEllipse,
           draw: drawEllipse,
         },
       ];
 
-      // Drawing functions for the overlay features. Each receives the canvas
-      // context, the box, the coordinate correction factor, the current scale,
-      // and the overlay color; it sets its own style and returns early when the
-      // box lacks the columns it needs.
-      function drawBbox(ctx, b, corr, s, color) {
+      // Drawing functions for the overlay features. Each feature is split into
+      // a style function (sets the canvas state once per feature per frame)
+      // and a draw function (per box). Setting strokeStyle/fillStyle/font per
+      // box is expensive with many boxes, so draw() batches by feature: style
+      // once, then draw the feature for every box. The draw functions return
+      // early when the box lacks the columns they need.
+      function styleBbox(ctx, s, color) {
         ctx.strokeStyle = color;
         ctx.lineWidth = 2 / s; // ~2px on screen, at any zoom level
+      }
+      function drawBbox(ctx, b, corr) {
         ctx.strokeRect(
           b.x * corr,
           b.y * corr,
@@ -282,7 +292,11 @@
       // centered on the bounding box; length/width are corrected like the box
       // coordinates. The angle is interpreted relative to the image vertical
       // (row axis). The major axis (length) is drawn along angle + PI/2.
-      function drawEllipse(ctx, b, corr, s, color) {
+      function styleEllipse(ctx, s, color) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2 / s;
+      }
+      function drawEllipse(ctx, b, corr) {
         if (
           b.angle === undefined ||
           b.len === undefined ||
@@ -292,8 +306,6 @@
         ) {
           return;
         }
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2 / s;
         ctx.beginPath();
         ctx.ellipse(
           ((b.x + b.x1) / 2) * corr,
@@ -309,9 +321,11 @@
 
       // Optional dot at the x/y column position (the complement of the dark
       // blue overlay), constant size on screen.
-      function drawXy(ctx, b, corr, s, color) {
-        if (b.px === undefined || b.py === undefined) return;
+      function styleXy(ctx, s, color) {
         ctx.fillStyle = color;
+      }
+      function drawXy(ctx, b, corr, s) {
+        if (b.px === undefined || b.py === undefined) return;
         ctx.beginPath();
         ctx.arc(b.px * corr, b.py * corr, 3 / s, 0, 2 * Math.PI);
         ctx.fill();
@@ -320,21 +334,25 @@
       // Optional labels: id (integer) above the top-right corner, conf (two
       // decimals) below the bottom-right corner of the box. Font size divided
       // by s keeps the text at a constant size on screen at any zoom level.
-      function drawId(ctx, b, corr, s, color) {
-        if (b.id === undefined) return;
+      function styleId(ctx, s, color) {
         ctx.fillStyle = color;
         ctx.font = 18 / s + "px sans-serif";
         ctx.textAlign = "left";
         ctx.textBaseline = "bottom";
+      }
+      function drawId(ctx, b, corr) {
+        if (b.id === undefined) return;
         ctx.fillText(String(Math.round(b.id)), b.x1 * corr, b.y * corr);
       }
 
-      function drawConf(ctx, b, corr, s, color) {
-        if (b.conf === undefined) return;
+      function styleConf(ctx, s, color) {
         ctx.fillStyle = color;
         ctx.font = 18 / s + "px sans-serif";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
+      }
+      function drawConf(ctx, b, corr) {
+        if (b.conf === undefined) return;
         ctx.fillText(b.conf.toFixed(2), b.x1 * corr, b.y1 * corr);
       }
 
@@ -1376,11 +1394,14 @@
       }
 
       // ----- Rendering: video + boxes in the same canvas, same scaling -----
-      // The draw loop only runs while playing (the video changes every frame).
-      // While paused the canvas is static, so draw() is invoked on demand via
-      // requestDraw() whenever something visible changes (seek, zoom/pan, layer
-      // toggles, TSV fills, ...). requestDraw() coalesces those requests into a
-      // single animation frame.
+      // While playing, draw() re-registers itself with
+      // video.requestVideoFrameCallback(), so the canvas is repainted only when
+      // the video presents a new frame (throttled to the video's frame rate)
+      // instead of on every animation frame. While paused no new frames arrive,
+      // so the canvas is static and draw() is invoked on demand via requestDraw()
+      // whenever something visible changes (seek, zoom/pan, layer toggles, TSV
+      // fills, ...). requestDraw() coalesces those requests into a single
+      // animation frame.
       var drawRequested = false;
       function requestDraw() {
         if (drawRequested) return;
@@ -1414,15 +1435,11 @@
           // the next block so playback never waits on a slice read.
           prefetchAhead(cur);
 
-          // Repaint the whole canvas every animation frame, always in this
-          // order: clear, then video image, then boxes. Clearing AFTER drawing
-          // (or only on frame changes) would blank the picture for a frame and
-          // cause visible blinking.
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-          // Single zoom/pan transform in video-native pixel space, shared by the
-          // video image and the box overlay so they can never drift apart.
+          // No clearRect needed: the video image always covers the whole canvas
+          // (clampPan keeps its edges outside the canvas at any zoom), so
+          // drawImage overwrites every pixel. The zoom/pan transform below is
+          // in video-native pixel space, shared by the video image and the box
+          // overlay so they can never drift apart.
           var s = baseScale * view.zoom;
           ctx.setTransform(s, 0, 0, s, view.panX, view.panY);
 
@@ -1432,21 +1449,27 @@
           if (boxes && video.videoWidth > 0) {
             // Coordinates corrected for e.g. micrometers (still in native pixels)
             var corr = appliedFactor();
-            for (var i = 0; i < boxes.length; i++) {
-              var b = boxes[i];
-              // Draw each enabled overlay feature in its configured color; the
-              // draw functions skip boxes that lack the needed columns.
-              for (var d = 0; d < overlayDefs.length; d++) {
-                var def = overlayDefs[d];
-                var chk = overlayChk[def.key];
-                if (chk && chk.checked) def.draw(ctx, b, corr, s, def.color);
+            // Draw each enabled overlay feature in its configured color: set the
+            // canvas state once per feature, then draw it for every box. The
+            // draw functions skip boxes that lack the needed columns.
+            for (var d = 0; d < overlayDefs.length; d++) {
+              var def = overlayDefs[d];
+              var chk = overlayChk[def.key];
+              if (!chk || !chk.checked) continue;
+              def.style(ctx, s, def.color);
+              for (var i = 0; i < boxes.length; i++) {
+                def.draw(ctx, boxes[i], corr, s);
               }
             }
           }
         }
-        // Keep the loop alive while playing; when paused, stop and wait for
-        // the next requestDraw().
-        if (playing) requestAnimationFrame(draw);
+        // Keep the loop alive while playing: re-register for the next video
+        // frame. The callback is one-shot, so it must be re-registered here.
+        // When paused, stop and wait for the next requestDraw().
+        if (playing) {
+          if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(draw);
+          else requestAnimationFrame(draw); // fallback for browsers without it
+        }
       }
       requestDraw(); // initial paint once the video has loaded
     </script>
