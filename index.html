@@ -46,6 +46,7 @@
       }
       /* Thin border around the video display */
       #stage {
+        align-self: flex-start;
         display: block;
         border: 1px solid #888;
         background: #000;
@@ -986,10 +987,10 @@
         if (video.duration > 0) seek.value = video.currentTime;
         timeLabel.textContent =
           "Frame " +
-          currentFrame() +
+          String(currentFrame()).padStart(String(totalFrames()).length, "\u2007") +
           " / " +
           totalFrames() +
-          "  " +
+          " | " +
           fmtTime(video.currentTime) +
           " / " +
           fmtTime(video.duration);
