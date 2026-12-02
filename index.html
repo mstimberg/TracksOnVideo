@@ -112,21 +112,68 @@
         vertical-align: middle;
         cursor: pointer;
       }
+      /* Modal for choosing between multiple files in the video/tracking subfolders */
+      #file-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 100;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #file-modal-backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.4);
+      }
+      #file-modal-box {
+        position: relative;
+        background: #fff;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        padding: 16px 20px;
+        max-width: 480px;
+        width: 90%;
+        max-height: 80vh;
+        overflow: auto;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+      }
+      #file-modal-box h2 {
+        margin-top: 0;
+        font-size: 1.1em;
+      }
+      #file-modal-box p {
+        margin-top: 0;
+      }
+      .file-modal-section {
+        margin-top: 10px;
+      }
+      .file-modal-section h3 {
+        font-size: 0.95em;
+        margin: 0 0 4px;
+      }
+      .file-modal-section label {
+        display: block;
+        margin: 2px 0;
+      }
+      #file-modal-buttons {
+        margin-top: 14px;
+        text-align: right;
+      }
+      #file-modal-buttons button {
+        padding: 4px 14px;
+        margin-left: 8px;
+      }
     </style>
   </head>
   <body>
     <h1>Overlay video with tracks</h1>
     <p>Client-side video player that overlays cell tracking data &ndash; no file leaves the browser.</p>
     <div id="header">
-      <input type="file" id="video-file" accept="video/*" />
-      <!-- The overlay can only be loaded after a video, so it starts disabled
-         and is enabled by the video-file change handler. -->
-      <input
-        type="file"
-        id="tsv-file"
-        accept=".tsv,.txt,.gz,text/tab-separated-values"
-        disabled
-      />
+      <!-- The folder is expected to contain a `video` subfolder with one video
+         file and an optional `tracking` subfolder with one TSV file; all other
+         subfolders are ignored. -->
+      <input type="file" id="folder" webkitdirectory directory />
       <span>Scale factor (&micro;m/pixel):</span>
       <input
         type="number"
@@ -155,7 +202,7 @@
     <div id="stage-area" style="display: none">
       <div id="video-wrap">
         <!-- The controls are hidden until a video is loaded (see the
-             video-file change handler). -->
+             folder change handler). -->
         <canvas id="stage">Your browser does not support HTML5 canvas.</canvas>
         <div id="controls" style="display: none">
           <button id="btn-play" type="button">Play</button>
@@ -188,6 +235,28 @@
       <div id="layer-panel"></div>
     </div>
 
+    <!-- Modal for choosing between multiple files in the `video`/`tracking`
+         subfolders; hidden unless a folder with several candidates is picked. -->
+    <div id="file-modal" style="display: none">
+      <div id="file-modal-backdrop"></div>
+      <div id="file-modal-box">
+        <h2>Select files</h2>
+        <p>The selected folder contains multiple files. Choose which to use:</p>
+        <div class="file-modal-section">
+          <h3>Video files</h3>
+          <div id="file-modal-video-options"></div>
+        </div>
+        <div class="file-modal-section">
+          <h3>Tracking files</h3>
+          <div id="file-modal-tracking-options"></div>
+        </div>
+        <div id="file-modal-buttons">
+          <button id="file-modal-cancel" type="button">Cancel</button>
+          <button id="file-modal-ok" type="button">OK</button>
+        </div>
+      </div>
+    </div>
+
     <script>
       "use strict";
 
@@ -195,7 +264,6 @@
       var canvas = document.getElementById("stage");
       var ctx = canvas.getContext("2d", { alpha: false });
       var scaleFactorEl = document.getElementById("scale-factor");
-      var tsvFileEl = document.getElementById("tsv-file");
 
       // File coordinates are multiplied by this before drawing. A factor of 5 means
       // the values are 5x the pixel values, so the correction is 1/5. Default 1.
@@ -219,6 +287,12 @@
       var statusEl = document.getElementById("status");
       var panelEl = document.getElementById("layer-panel");
       var stageArea = document.getElementById("stage-area");
+      var fileModal = document.getElementById("file-modal");
+      var fileModalVideoOptions = document.getElementById("file-modal-video-options");
+      var fileModalTrackingOptions = document.getElementById("file-modal-tracking-options");
+      var fileModalOk = document.getElementById("file-modal-ok");
+      var fileModalCancel = document.getElementById("file-modal-cancel");
+      var fileModalBackdrop = document.getElementById("file-modal-backdrop");
       // Per-column show/hide toggles, rebuilt whenever a TSV is loaded. Only columns
       // that exist in the file get a checked, enabled checkbox.
       var overlayChk = {};
@@ -508,40 +582,164 @@
       });
 
       // ----- Video loading (streamed via blob URL, not loaded fully into memory) -----
+      // Stops playback, clears the overlay state, and hides the player, i.e.
+      // returns the interface to its initial state. Used when a folder
+      // selection fails so the previous video does not keep playing.
+      function resetInterface() {
+        if (video.src) URL.revokeObjectURL(video.src);
+        video.removeAttribute("src");
+        video.load();
+        playing = false;
+        rVfcArmed = false;
+        frameIndex.clear();
+        frameCache.clear();
+        pendingReads.clear();
+        prefetchEnd = -1;
+        prefetchInFlight = false;
+        tsvMaxFrame = -1;
+        tsvGen++;
+        tsvFile = null;
+        tsvEol = null;
+        tsvCol = null;
+        tsvTotalBoxes = 0;
+        tsvTotalFrames = 0;
+        maxBoxX = 0;
+        maxBoxY = 0;
+        overlayFrame = 0;
+        lastBoxes = null;
+        panelEl.textContent = "";
+        overlayChk = {};
+        view.zoom = 1;
+        view.panX = 0;
+        view.panY = 0;
+        controlsEl.style.display = "none";
+        stageArea.style.display = "none";
+        btnPlay.textContent = "Play";
+      }
+
+      // Shows the file-selection modal for the given candidate files and
+      // resolves with the chosen {videoFile, trackingFile}, or null if the
+      // user cancels. The modal is only shown when a subfolder has more than
+      // one file, but it also lists single-file subfolders (with a radio
+      // button that cannot be unselected).
+      function chooseFiles(videoFiles, trackingFiles) {
+        return new Promise(function (resolve) {
+          function buildOptions(container, files, name, emptyText) {
+            container.textContent = "";
+            if (files.length === 0) {
+              container.textContent = emptyText;
+              return;
+            }
+            files.forEach(function (f, i) {
+              var label = document.createElement("label");
+              var radio = document.createElement("input");
+              radio.type = "radio";
+              radio.name = name;
+              radio.value = String(i);
+              if (i === 0) radio.checked = true;
+              label.appendChild(radio);
+              label.appendChild(document.createTextNode(" " + f.name));
+              container.appendChild(label);
+            });
+          }
+          buildOptions(
+            fileModalVideoOptions,
+            videoFiles,
+            "video-choice",
+            "No video file found."
+          );
+          buildOptions(
+            fileModalTrackingOptions,
+            trackingFiles,
+            "tracking-choice",
+            "No tracking file found."
+          );
+          fileModal.style.display = "flex";
+          function cleanup() {
+            fileModal.style.display = "none";
+            fileModalOk.removeEventListener("click", onOk);
+            fileModalCancel.removeEventListener("click", onCancel);
+            fileModalBackdrop.removeEventListener("click", onCancel);
+            document.removeEventListener("keydown", onKeydown);
+          }
+          function finish(result) {
+            cleanup();
+            resolve(result);
+          }
+          function onOk() {
+            var vi = parseInt(
+              fileModalVideoOptions.querySelector(
+                'input[name="video-choice"]:checked'
+              ).value,
+              10
+            );
+            var trackingRadio = fileModalTrackingOptions.querySelector(
+              'input[name="tracking-choice"]:checked'
+            );
+            finish({
+              videoFile: videoFiles[vi],
+              trackingFile: trackingRadio
+                ? trackingFiles[parseInt(trackingRadio.value, 10)]
+                : null,
+            });
+          }
+          function onCancel() {
+            finish(null);
+          }
+          function onKeydown(e) {
+            if (e.key === "Escape") onCancel();
+          }
+          fileModalOk.addEventListener("click", onOk);
+          fileModalCancel.addEventListener("click", onCancel);
+          fileModalBackdrop.addEventListener("click", onCancel);
+          document.addEventListener("keydown", onKeydown);
+        });
+      }
+
+      // The folder is expected to contain a `video` subfolder with one video
+      // file and an optional `tracking` subfolder with one TSV file; all other
+      // subfolders are ignored. If a subfolder contains several files, a modal
+      // asks which one to use.
       document
-        .getElementById("video-file")
-        .addEventListener("change", function (e) {
-          var file = e.target.files[0];
-          if (!file) return;
-          if (video.src) URL.revokeObjectURL(video.src);
+        .getElementById("folder")
+        .addEventListener("change", async function (e) {
+          var videoFiles = [];
+          var trackingFiles = [];
+          for (var i = 0; i < e.target.files.length; i++) {
+            var f = e.target.files[i];
+            // webkitRelativePath includes the selected folder itself, e.g.
+            // "myfolder/video/movie.mp4", so match on path segments.
+            var segments = f.webkitRelativePath.split("/");
+            if (segments.indexOf("video") !== -1) {
+              videoFiles.push(f);
+            } else if (segments.indexOf("tracking") !== -1) {
+              trackingFiles.push(f);
+            }
+          }
+          if (videoFiles.length === 0) {
+            resetInterface();
+            statusEl.textContent =
+              "Error: no video file found in the selected folder (expected a `video` subfolder).";
+            e.target.value = ""; // allow re-selecting the same folder
+            return;
+          }
+          var videoFile = videoFiles[0];
+          var trackingFile = trackingFiles.length > 0 ? trackingFiles[0] : null;
+          if (videoFiles.length > 1 || trackingFiles.length > 1) {
+            var choice = await chooseFiles(videoFiles, trackingFiles);
+            if (!choice) {
+              e.target.value = ""; // allow re-selecting the same folder
+              return; // cancelled: keep the current video
+            }
+            videoFile = choice.videoFile;
+            trackingFile = choice.trackingFile;
+          }
           // A new video invalidates the whole overlay: drop every box, the scale
           // warning statistics, the paused frame, and the layer toggles, and forget
-          // the overlay file (its input is emptied below, so picking the same file
+          // the overlay file (the input is emptied below, so picking the same folder
           // again still fires a change event).
-          frameIndex.clear();
-          frameCache.clear();
-          pendingReads.clear();
-          prefetchEnd = -1;
-          prefetchInFlight = false;
-          tsvMaxFrame = -1;
-          tsvGen++;
-          tsvFile = null;
-          tsvEol = null;
-          tsvCol = null;
-          tsvTotalBoxes = 0;
-          tsvTotalFrames = 0;
-          maxBoxX = 0;
-          maxBoxY = 0;
-          overlayFrame = 0;
-          lastBoxes = null;
-          panelEl.textContent = "";
-          overlayChk = {};
-          tsvFileEl.value = "";
-          tsvFileEl.disabled = false; // overlay may only be loaded after a video
-          view.zoom = 1;
-          view.panX = 0;
-          view.panY = 0;
-          var url = URL.createObjectURL(file);
+          resetInterface();
+          var url = URL.createObjectURL(videoFile);
           video.src = url;
           video.load();
           controlsEl.style.display = "flex"; // the controls row reveals the player
@@ -554,7 +752,12 @@
           rVfcArmed = false; // the previous media's callback (if any) is gone
           requestDraw(); // start the draw loop
           btnPlay.textContent = "Pause";
-          statusEl.textContent = "Video: " + file.name + " (loading...)";
+          statusEl.textContent = "Video: " + videoFile.name + " (loading...)";
+          if (trackingFile) {
+            parseTsvFilename(trackingFile.name);
+            indexTsv(trackingFile);
+          }
+          e.target.value = ""; // allow re-selecting the same folder
         });
       video.addEventListener("loadedmetadata", fitCanvas);
       video.addEventListener("error", function () {
@@ -817,13 +1020,6 @@
       });
 
       // ----- TSV loading -----
-      tsvFileEl.addEventListener("change", function (e) {
-        var file = e.target.files[0];
-        if (!file) return;
-        parseTsvFilename(file.name);
-        indexTsv(file);
-      });
-
       // Resolve column positions from the header row by name, so that any
       // extra columns (e.g. x and y) can be present and are simply ignored.
       // Every file has a header, so it is always the first line.
