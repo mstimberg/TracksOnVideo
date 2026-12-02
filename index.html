@@ -1042,9 +1042,11 @@
             var def = overlayDefs[d];
             var chk = overlayChk[def.key];
             if (!chk || !chk.checked) continue;
-            def.style(octx, baseScale, def.color);
+            // reference display width for export
+            const exportScale = 960 / video.videoWidth;
+            def.style(octx, exportScale, def.color);
             for (var i = 0; i < boxes.length; i++) {
-              def.draw(octx, boxes[i], corr, baseScale);
+              def.draw(octx, boxes[i], corr, exportScale);
             }
           }
         }
