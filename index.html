@@ -263,6 +263,9 @@
       // the factor that converts them to video pixels and is set when a
       // tracking file is loaded. Default 1 (no correction).
       var pixelSize = 1;
+      // True when settings.yaml provided a valid `tracking.pixel_size`; the
+      // scale bar overlay is only offered when this information exists.
+      var pixelSizeKnown = false;
       // Factor applied to tracking coordinates before drawing: 1 for files
       // whose values are already in pixels, 1/pixelSize for files in µm.
       var pixelScale = 1;
@@ -363,6 +366,16 @@
           style: styleEllipse,
           draw: drawEllipse,
         },
+        {
+          key: "scalebar",
+          label: "scalebar",
+          color: "#ffffff",
+          exists: function () {
+            return pixelSizeKnown;
+          },
+          style: styleScalebar,
+          draw: drawScalebar,
+        },
       ];
 
       // Drawing functions for the overlay features. Each feature is split into
@@ -450,6 +463,71 @@
       function drawConf(ctx, b, corr) {
         if (b.conf === undefined) return;
         ctx.fillText(b.conf.toFixed(2), b.x1 * corr, b.y1 * corr);
+      }
+
+      // Scale bar: a horizontal bar of a round physical length (1mm, 100µm,
+      // 10µm, ...) with a label, drawn at a fixed position on screen (bottom
+      // left) regardless of pan. The bar is drawn in screen space, so unlike
+      // the other overlays it resets the canvas transform: its length is
+      // physical length * s / pixelSize, i.e. it grows with zoom. The round
+      // length is chosen so the bar never exceeds 25% of the canvas width
+      // (and never falls below a minimum width).
+      function styleScalebar(ctx, s, color) {
+        ctx.fillStyle = color;
+        ctx.strokeStyle = color;
+        // The bar and label are drawn in screen space (see drawScalebar), so
+        // the sizes are relative to the canvas being drawn to: 13px font on
+        // the display canvas, scaled up proportionally on the
+        // higher-resolution export canvas.
+        var k = ctx.canvas.width / canvas.width;
+        ctx.lineWidth = 4 * k;
+        ctx.font = (13 * k) + "px sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+      }
+      function drawScalebar(ctx, b, corr, s) {
+        // The bar is drawn in screen space: reset the transform (the caller
+        // set it to the zoom/pan transform) and restore it afterwards.
+        var saved = ctx.getTransform();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        // The export canvas is at the video's native resolution, so the
+        // scalebar's scale there is 1 screen px per video px (the display
+        // canvas is downscaled to fit the window, hence its s). All fixed
+        // sizes (margins, bar thickness, minimum width, font) scale by
+        // k = ctx.canvas.width / canvas.width so the export is a faithful
+        // upscale of the on-screen bar.
+        var k = ctx.canvas.width / canvas.width;
+        var scale = ctx.canvas.width === canvas.width ? s : 1;
+        // On-screen length of a physical distance: D µm is D/pixelSize video
+        // pixels, and scale is the screen scale (screen px per video px), so
+        // the bar is D * scale / pixelSize screen px.
+        var pxPerUm = scale / pixelSize;
+        // Round physical lengths, largest first; pick the largest one whose
+        // bar fits within 25% of the canvas width.
+        var lengths = [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1];
+        var chosen = null;
+        for (var i = 0; i < lengths.length; i++) {
+          var px = lengths[i] * pxPerUm;
+          if (px <= ctx.canvas.width * 0.25) {
+            chosen = { um: lengths[i], px: px };
+            break;
+          }
+        }
+        if (!chosen) return; // even 1µm is too wide (extreme zoom-out)
+        // Minimum on-screen width: draw the bar at least 40px wide while
+        // keeping the round-length label (the length itself is unchanged).
+        var barPx = Math.max(chosen.px, 40 * k);
+        var x = 12 * k;
+        var y = ctx.canvas.height - 12 * k - 4 * k; // 4px bar height, 12px margin
+        ctx.fillRect(x, y, barPx, 4 * k);
+        // Label above the bar: alphabetic baseline 4px above the bar's top.
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(
+          chosen.um >= 1000 ? chosen.um / 1000 + " mm" : chosen.um + " µm",
+          x,
+          y - 4 * k,
+        );
+        ctx.setTransform(saved);
       }
 
       // Index of the loaded TSV: frame number -> {start, end, boxCount}, where
@@ -588,6 +666,7 @@
         pixelSize = 1;
         pixelScale = 1;
         pixelScaleWarning = false;
+        pixelSizeKnown = false;
         overlayFrame = 0;
         lastBoxes = null;
         panelEl.textContent = "";
@@ -785,6 +864,7 @@
           // still fires a change event).
           resetInterface();
           pixelSize = pixel === null ? 1 : pixel;
+          pixelSizeKnown = pixel !== null;
           if (trackingFile) {
             pixelScale = trackingScale(trackingFile.name);
           }
@@ -1036,15 +1116,17 @@
         if (boxes === null && lastBoxes) {
           boxes = lastBoxes;
         }
-        if (boxes) {
-          var corr = appliedFactor();
-          for (var d = 0; d < overlayDefs.length; d++) {
-            var def = overlayDefs[d];
-            var chk = overlayChk[def.key];
-            if (!chk || !chk.checked) continue;
-            // reference display width for export
-            const exportScale = 960 / video.videoWidth;
-            def.style(octx, exportScale, def.color);
+        // Same overlay dispatch as draw(): runs even when the frame has no
+        // boxes, so the scale bar is included in the export.
+        var corr = appliedFactor();
+        for (var d = 0; d < overlayDefs.length; d++) {
+          var def = overlayDefs[d];
+          var chk = overlayChk[def.key];
+          if (!chk || !chk.checked) continue;
+          // reference display width for export
+          const exportScale = 960 / video.videoWidth;
+          def.style(octx, exportScale, def.color);
+          if (boxes) {
             for (var i = 0; i < boxes.length; i++) {
               def.draw(octx, boxes[i], corr, exportScale);
             }
@@ -1595,6 +1677,18 @@
         for (var i = 0; i < overlayDefs.length; i++) {
           var def = overlayDefs[i];
           var exists = def.exists(col);
+          // The scale bar has no TSV column: hide its checkbox entirely when
+          // the pixel size is unknown (no settings.yaml value), rather than
+          // showing a disabled checkbox.
+          if (def.key === "scalebar" && !exists) continue;
+          // Visually separate the scale bar (a display-only overlay, not a
+          // tracking column) from the column-based features above it.
+          if (def.key === "scalebar") {
+            var sep = document.createElement("div");
+            sep.style.borderTop = "1px solid #d1d5db";
+            sep.style.margin = "8px 0 6px 0";
+            panelEl.appendChild(sep);
+          }
           var cb = document.createElement("input");
           cb.type = "checkbox";
           cb.checked = exists; // existing columns are on by default
@@ -1711,16 +1805,20 @@
           }
           if (boxes && video.videoWidth > 0) {
             lastBoxes = boxes;
-            // Coordinates corrected for e.g. micrometers (still in native pixels)
-            var corr = appliedFactor();
-            // Draw each enabled overlay feature in its configured color: set the
-            // canvas state once per feature, then draw it for every box. The
-            // draw functions skip boxes that lack the needed columns.
-            for (var d = 0; d < overlayDefs.length; d++) {
-              var def = overlayDefs[d];
-              var chk = overlayChk[def.key];
-              if (!chk || !chk.checked) continue;
-              def.style(ctx, s, def.color);
+          }
+          // Coordinates corrected for e.g. micrometers (still in native pixels)
+          var corr = appliedFactor();
+          // Draw each enabled overlay feature in its configured color: set the
+          // canvas state once per feature, then draw it for every box. The
+          // draw functions skip boxes that lack the needed columns. This runs
+          // even when the frame has no boxes, so the scale bar (which does not
+          // depend on boxes) still renders.
+          for (var d = 0; d < overlayDefs.length; d++) {
+            var def = overlayDefs[d];
+            var chk = overlayChk[def.key];
+            if (!chk || !chk.checked) continue;
+            def.style(ctx, s, def.color);
+            if (boxes) {
               for (var i = 0; i < boxes.length; i++) {
                 def.draw(ctx, boxes[i], corr, s);
               }
