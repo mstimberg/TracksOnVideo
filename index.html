@@ -171,18 +171,10 @@
     <p>Client-side video player that overlays cell tracking data &ndash; no file leaves the browser.</p>
     <div id="header">
       <!-- The folder is expected to contain a `video` subfolder with one video
-         file and an optional `tracking` subfolder with one TSV file; all other
-         subfolders are ignored. -->
+         file, an optional `tracking` subfolder with one TSV file, and a
+         `settings.yaml` file providing the video fps and the tracking pixel
+         size; all other subfolders are ignored. -->
       <input type="file" id="folder" webkitdirectory directory />
-      <span>Scale factor (&micro;m/pixel):</span>
-      <input
-        type="number"
-        id="scale-factor"
-        value="1"
-        min="1"
-        step="any"
-        title="See the status line for the applied correction (1 / factor)"
-      />
     </div>
     <div id="status"></div>
 
@@ -263,27 +255,20 @@
       var video = document.getElementById("video");
       var canvas = document.getElementById("stage");
       var ctx = canvas.getContext("2d", { alpha: false });
-      var scaleFactorEl = document.getElementById("scale-factor");
 
-      // File coordinates are multiplied by this before drawing. A factor of 5 means
-      // the values are 5x the pixel values, so the correction is 1/5. Default 1.
+      // Pixel size in µm/pixel from settings.yaml (tracking.pixel_size). File
+      // coordinates are multiplied by 1/pixelSize before drawing: a pixel size
+      // of 5 means the values are 5x the pixel values, so the correction is
+      // 1/5. Default 1 (no correction).
+      var pixelSize = 1;
       function appliedFactor() {
-        var v = parseFloat(scaleFactorEl.value);
-        return isFinite(v) && v > 0 ? 1 / v : 1;
+        return 1 / pixelSize;
       }
 
-      // The TSV filename encodes the video's framerate, e.g.
-      // "tracking_linked_20.0_fps_1_um.tsv.gz" means 20 fps. The "fps" part is
-      // hardcoded, preceded by a number and separated with an underscore; nothing
-      // else about the name is assumed. Set by parseTsvFilename when a TSV is
-      // loaded; the initial value only applies before that.
+      // Video framerate from settings.yaml (video.fps). Used to map video time
+      // to TSV frame numbers; the initial value only applies before a folder
+      // with a tracking file is loaded.
       var tsvFps = 20;
-      function parseTsvFilename(name) {
-        var m = /_([0-9.]+)_fps_([0-9.]+)_um/.exec(name);
-        if (m) {
-          tsvFps = parseFloat(m[1]);
-        }
-      }
       var statusEl = document.getElementById("status");
       var panelEl = document.getElementById("layer-panel");
       var stageArea = document.getElementById("stage-area");
@@ -490,10 +475,6 @@
       // Highest frame number seen in the TSV. Frames without boxes are gaps
       // with no index entry; this bounds the gap scan in prefetchAhead.
       var tsvMaxFrame = -1;
-      // Largest box coordinate over the current TSV (file units). Compared against the
-      // video dimensions after the factor correction to detect a too-low scale factor.
-      var maxBoxX = 0;
-      var maxBoxY = 0;
       // Frame whose boxes are shown in the overlay while the video is paused.
       // While playing, the overlay follows video.currentTime instead.
       var overlayFrame = 0;
@@ -545,41 +526,14 @@
         if (tsvTotalFrames) {
           text += ` | ${tsvTotalBoxes} boxes across ${tsvTotalFrames} frames`;
         }
-        text += ` | coords x${fac.toFixed(3)} (1/${parseFloat(
-          scaleFactorEl.value,
-        )}) | speed ${currentSpeed().toFixed(2)}x | zoom ${view.zoom.toFixed(
+        text += ` | coords x${fac.toFixed(3)} (1/${pixelSize}) | speed ${currentSpeed().toFixed(
           2,
-        )}x`;
+        )}x | zoom ${view.zoom.toFixed(2)}x`;
         if (tsvTotalFrames) {
           text += ` | fps ${tsvFps.toFixed(1)}`;
         }
         statusEl.textContent = text;
-        // If the corrected box coordinates still reach beyond the video frame, the
-        // scale factor is definitely too low (typically still at its default 1).
-        // Show only the minimal factor value that would make the boxes fit.
-        if (
-          tsvTotalFrames &&
-          video.videoWidth > 0 &&
-          video.videoHeight > 0
-        ) {
-          var need = Math.max(
-            maxBoxX / video.videoWidth,
-            maxBoxY / video.videoHeight,
-          );
-          if (need > (parseFloat(scaleFactorEl.value) || 1)) {
-            statusEl.innerHTML += ` <span style="color:#c00;font-weight:bold;">WARNING: scale factor too low - set the factor to at least ${(
-              Math.ceil(need * 100) / 100
-            ).toFixed(2)}</span>`;
-          }
-        }
       }
-
-      // Reparse nothing: the factor is applied at draw time, so just refresh the
-      // overlay and the status line.
-      scaleFactorEl.addEventListener("input", function () {
-        updateStatus();
-        requestDraw(); // the factor is applied at draw time
-      });
 
       // ----- Video loading (streamed via blob URL, not loaded fully into memory) -----
       // Stops playback, clears the overlay state, and hides the player, i.e.
@@ -603,8 +557,7 @@
         tsvCol = null;
         tsvTotalBoxes = 0;
         tsvTotalFrames = 0;
-        maxBoxX = 0;
-        maxBoxY = 0;
+        pixelSize = 1;
         overlayFrame = 0;
         lastBoxes = null;
         panelEl.textContent = "";
@@ -696,15 +649,47 @@
         });
       }
 
+      // Minimal indentation-aware YAML lookup: returns the first scalar value
+      // of `key` inside the top-level `section` block, or null if the section
+      // or key is missing. Only used for settings.yaml's `video.fps` and
+      // `tracking.pixel_size`; all other content is ignored.
+      function yamlSectionValue(text, section, key) {
+        var lines = text.split(/\r?\n/);
+        var inSection = false;
+        var sectionIndent = -1;
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i];
+          var trimmed = line.trim();
+          if (!trimmed || trimmed.charAt(0) === "#") continue;
+          var indent = line.length - line.replace(/^ +/, "").length;
+          if (!inSection) {
+            if (trimmed === section + ":") {
+              inSection = true;
+              sectionIndent = indent;
+            }
+            continue;
+          }
+          if (indent <= sectionIndent) break; // left the section
+          var m = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(trimmed);
+          if (m && m[1] === key) {
+            var value = parseFloat(m[2]);
+            return isFinite(value) && value > 0 ? value : null;
+          }
+        }
+        return null;
+      }
+
       // The folder is expected to contain a `video` subfolder with one video
-      // file and an optional `tracking` subfolder with one TSV file; all other
-      // subfolders are ignored. If a subfolder contains several files, a modal
-      // asks which one to use.
+      // file, an optional `tracking` subfolder with one TSV file, and a
+      // `settings.yaml` file providing the video fps and the tracking pixel
+      // size; all other subfolders are ignored. If a subfolder contains
+      // several files, a modal asks which one to use.
       document
         .getElementById("folder")
         .addEventListener("change", async function (e) {
           var videoFiles = [];
           var trackingFiles = [];
+          var settingsFile = null;
           for (var i = 0; i < e.target.files.length; i++) {
             var f = e.target.files[i];
             // webkitRelativePath includes the selected folder itself, e.g.
@@ -714,12 +699,21 @@
               videoFiles.push(f);
             } else if (segments.indexOf("tracking") !== -1) {
               trackingFiles.push(f);
+            } else if (f.name === "settings.yaml" && !settingsFile) {
+              settingsFile = f;
             }
           }
           if (videoFiles.length === 0) {
             resetInterface();
             statusEl.textContent =
               "Error: no video file found in the selected folder (expected a `video` subfolder).";
+            e.target.value = ""; // allow re-selecting the same folder
+            return;
+          }
+          if (!settingsFile) {
+            resetInterface();
+            statusEl.textContent =
+              "Error: no settings.yaml file found in the selected folder.";
             e.target.value = ""; // allow re-selecting the same folder
             return;
           }
@@ -734,18 +728,40 @@
             videoFile = choice.videoFile;
             trackingFile = choice.trackingFile;
           }
-          // A new video invalidates the whole overlay: drop every box, the scale
-          // warning statistics, the paused frame, and the layer toggles, and forget
-          // the overlay file (the input is emptied below, so picking the same folder
-          // again still fires a change event).
+          var settingsText = await settingsFile.text();
+          var fps = yamlSectionValue(settingsText, "video", "fps");
+          var pixel = yamlSectionValue(settingsText, "tracking", "pixel_size");
+          if (trackingFile) {
+            // The fps and pixel size only matter when a tracking file is
+            // loaded; without one the defaults (20 fps, 1 µm/px) apply.
+            if (fps === null) {
+              resetInterface();
+              statusEl.textContent =
+                "Error: no valid `video.fps` value in settings.yaml.";
+              e.target.value = "";
+              return;
+            }
+            if (pixel === null) {
+              resetInterface();
+              statusEl.textContent =
+                "Error: no valid `tracking.pixel_size` value in settings.yaml.";
+              e.target.value = "";
+              return;
+            }
+          }
+          // A new video invalidates the whole overlay: drop every box, the
+          // paused frame, and the layer toggles, and forget the overlay file
+          // (the input is emptied below, so picking the same folder again
+          // still fires a change event).
           resetInterface();
+          pixelSize = pixel === null ? 1 : pixel;
           var url = URL.createObjectURL(videoFile);
           video.src = url;
           video.load();
           controlsEl.style.display = "flex"; // the controls row reveals the player
           stageArea.style.display = "flex"; // no black placeholder before a video is chosen
           fixPlayButtonWidth(); // measure with the controls visible (offsetWidth)
-          tsvFps = 20; // the new TSV (if any) sets this from its filename
+          tsvFps = fps === null ? 20 : fps;
           playing = true;
           video.playbackRate = currentSpeed();
           video.play().catch(function () {});
@@ -754,7 +770,6 @@
           btnPlay.textContent = "Pause";
           statusEl.textContent = "Video: " + videoFile.name + " (loading...)";
           if (trackingFile) {
-            parseTsvFilename(trackingFile.name);
             indexTsv(trackingFile);
           }
           e.target.value = ""; // allow re-selecting the same folder
@@ -1149,8 +1164,6 @@
         prefetchEnd = -1;
         prefetchInFlight = false;
         tsvMaxFrame = -1;
-        maxBoxX = 0;
-        maxBoxY = 0;
         tsvTotalBoxes = 0;
         tsvTotalFrames = 0;
         tsvCol = null;
@@ -1226,8 +1239,6 @@
             y0 = y1;
             y1 = tmp2;
           }
-          if (x1 > maxBoxX) maxBoxX = x1;
-          if (y1 > maxBoxY) maxBoxY = y1;
           if (frame > tsvMaxFrame) tsvMaxFrame = frame;
 
           if (!cur || cur.frame !== frame) {
