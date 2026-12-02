@@ -256,13 +256,36 @@
       var canvas = document.getElementById("stage");
       var ctx = canvas.getContext("2d", { alpha: false });
 
-      // Pixel size in µm/pixel from settings.yaml (tracking.pixel_size). File
-      // coordinates are multiplied by 1/pixelSize before drawing: a pixel size
-      // of 5 means the values are 5x the pixel values, so the correction is
-      // 1/5. Default 1 (no correction).
+      // Pixel size in µm/pixel from settings.yaml (tracking.pixel_size). The
+      // tracking file's values are either already in pixels (filename contains
+      // "<pixel_size>_um") or in µm (filename contains "1_um"); pixelScale is
+      // the factor that converts them to video pixels and is set when a
+      // tracking file is loaded. Default 1 (no correction).
       var pixelSize = 1;
+      // Factor applied to tracking coordinates before drawing: 1 for files
+      // whose values are already in pixels, 1/pixelSize for files in µm.
+      var pixelScale = 1;
+      // Set when the tracking filename contains neither "1_um" nor
+      // "<pixel_size>_um"; updateStatus() then appends a warning.
+      var pixelScaleWarning = false;
       function appliedFactor() {
-        return 1 / pixelSize;
+        return pixelScale;
+      }
+      // Determines the scale factor for the tracking file's coordinates from
+      // its filename: "1_um" means the values are in µm (multiply by
+      // 1/pixelSize to get video pixels), "<pixel_size>_um" (the exact value
+      // from settings.yaml) means they are already in pixels (no scaling).
+      // Any other name is unexpected: warn in the status bar and treat the
+      // values as pixels.
+      function trackingScale(name) {
+        if (/(^|[^0-9])1_um/.test(name)) {
+          return 1 / pixelSize;
+        }
+        if (new RegExp("(^|[^0-9])" + pixelSize + "_um").test(name)) {
+          return 1;
+        }
+        pixelScaleWarning = true;
+        return 1;
       }
 
       // Video framerate from settings.yaml (video.fps). Used to map video time
@@ -532,6 +555,10 @@
         if (tsvTotalFrames) {
           text += ` | fps ${tsvFps.toFixed(1)}`;
         }
+        if (pixelScaleWarning) {
+          text +=
+            " | WARNING: tracking filename contains neither `1_um` nor `<pixel_size>_um`; assuming values are in pixels";
+        }
         statusEl.textContent = text;
       }
 
@@ -558,6 +585,8 @@
         tsvTotalBoxes = 0;
         tsvTotalFrames = 0;
         pixelSize = 1;
+        pixelScale = 1;
+        pixelScaleWarning = false;
         overlayFrame = 0;
         lastBoxes = null;
         panelEl.textContent = "";
@@ -755,6 +784,9 @@
           // still fires a change event).
           resetInterface();
           pixelSize = pixel === null ? 1 : pixel;
+          if (trackingFile) {
+            pixelScale = trackingScale(trackingFile.name);
+          }
           var url = URL.createObjectURL(videoFile);
           video.src = url;
           video.load();
