@@ -308,6 +308,9 @@
       // Per-column show/hide toggles, rebuilt whenever a TSV is loaded. Only columns
       // that exist in the file get a checked, enabled checkbox.
       var overlayChk = {};
+      // Extra checkbox grouped under the ellipse feature: flips the ellipse
+      // angle (mirrors it). Unchecked by default, rebuilt on every TSV load.
+      var ellipseFlippedChk = null;
 
       // Overlay feature definitions: one entry per optional overlay, with the
       // checkbox label, an existence test against the resolved TSV columns, a
@@ -421,7 +424,9 @@
           ((b.y + b.y1) / 2) * corr,
           (b.len / 2) * corr,
           (b.hgt / 2) * corr,
-          b.angle + Math.PI / 2,
+          ellipseFlippedChk && ellipseFlippedChk.checked
+            ? -b.angle
+            : b.angle + Math.PI / 2,
           0,
           2 * Math.PI,
         );
@@ -1725,6 +1730,22 @@
           panelEl.appendChild(label);
           panelEl.appendChild(document.createElement("br"));
           overlayChk[def.key] = cb;
+          // The ellipse angle can be flipped (mirrored) via an extra checkbox,
+          // indented to visually group it with the ellipse feature above.
+          if (def.key === "ellipse") {
+            var flipCb = document.createElement("input");
+            flipCb.type = "checkbox";
+            flipCb.checked = false; // unchecked by default
+            flipCb.disabled = !exists;
+            flipCb.addEventListener("change", requestDraw);
+            var flipLabel = document.createElement("label");
+            flipLabel.style.marginLeft = "20px";
+            flipLabel.appendChild(flipCb);
+            flipLabel.appendChild(document.createTextNode(" flipped"));
+            panelEl.appendChild(flipLabel);
+            panelEl.appendChild(document.createElement("br"));
+            ellipseFlippedChk = flipCb;
+          }
         }
       }
 
