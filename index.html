@@ -372,7 +372,7 @@
         {
           key: "scalebar",
           label: "scalebar",
-          color: "#ffffff",
+          color: "#0033cc",
           exists: function () {
             return pixelSizeKnown;
           },
@@ -481,12 +481,12 @@
         ctx.fillStyle = color;
         ctx.strokeStyle = color;
         // The bar and label are drawn in screen space (see drawScalebar), so
-        // the sizes are relative to the canvas being drawn to: 13px font on
+        // the sizes are relative to the canvas being drawn to: 16px font on
         // the display canvas, scaled up proportionally on the
         // higher-resolution export canvas.
         var k = ctx.canvas.width / canvas.width;
         ctx.lineWidth = 4 * k;
-        ctx.font = (13 * k) + "px sans-serif";
+        ctx.font = (16 * k) + "px sans-serif";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
       }
@@ -1131,10 +1131,8 @@
           // reference display width for export
           const exportScale = 960 / video.videoWidth;
           def.style(octx, exportScale, def.color);
-          if (boxes) {
-            for (var i = 0; i < boxes.length; i++) {
-              def.draw(octx, boxes[i], corr, exportScale);
-            }
+          for (var i = 0; i < boxes.length; i++) {
+            def.draw(octx, boxes[i], corr, exportScale);
           }
         }
         off.toBlob(function (blob) {
