@@ -1991,7 +1991,9 @@
           if (def.key === "ellipse") {
             var flipCb = document.createElement("input");
             flipCb.type = "checkbox";
-            flipCb.checked = false; // unchecked by default
+            // Checked unless the settings.yaml has a top-level `inference`
+            // section; unchecked when it does.
+            flipCb.checked = !(settings && settings.inference);
             flipCb.disabled = !exists;
             flipCb.addEventListener("change", requestDraw);
             var flipLabel = document.createElement("label");
