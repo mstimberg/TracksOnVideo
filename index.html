@@ -30,6 +30,10 @@
         gap: 10px;
         margin-bottom: 12px;
       }
+      #folder-label {
+        color: #444;
+        font-family: ui-monospace, monospace;
+      }
       #status {
         display: block;
         margin-bottom: 12px;
@@ -176,6 +180,7 @@
          `settings.yaml` file providing the video fps and the tracking pixel
          size; all other subfolders are ignored. -->
       <input type="file" id="folder" webkitdirectory directory />
+      <span id="folder-label"></span>
     </div>
     <div id="status"></div>
 
@@ -793,14 +798,33 @@
         return null;
       }
 
+      // File inputs do not fire `change` when the same folder is picked again,
+      // so the input's value is cleared right before the picker opens; this way
+      // every pick fires `change`. The #folder-label span next to the input
+      // shows the chosen directory: browsers only expose its own name (the
+      // first component of each file's relative path), all parent directories
+      // are hidden for privacy.
+      var folderInput = document.getElementById("folder");
+      var folderLabel = document.getElementById("folder-label");
+      folderInput.addEventListener("click", function () {
+        folderInput.value = "";
+      });
+
       // The folder is expected to contain a `video` subfolder with one video
       // file, an optional `tracking` subfolder with one TSV file, and a
       // `settings.yaml` file providing the video fps and the tracking pixel
       // size; all other subfolders are ignored. If a subfolder contains
       // several files, a modal asks which one to use.
-      document
-        .getElementById("folder")
-        .addEventListener("change", async function (e) {
+      folderInput.addEventListener("change", async function (e) {
+          // Browsers only expose the selected folder's own name (the first
+          // component of each file's relative path); parent directories are
+          // hidden for privacy, so the label shows "…/<folder>".
+          var dirName = null;
+          if (e.target.files.length && e.target.files[0].webkitRelativePath) {
+            var root = e.target.files[0].webkitRelativePath.split("/")[0];
+            if (root) dirName = root;
+          }
+          folderLabel.textContent = dirName ? "…/" + dirName : "";
           var videoFiles = [];
           var trackingFiles = [];
           var settingsFile = null;
@@ -821,14 +845,12 @@
             resetInterface();
             statusEl.textContent =
               "Error: no video file found in the selected folder (expected a `video` subfolder).";
-            e.target.value = ""; // allow re-selecting the same folder
             return;
           }
           if (!settingsFile) {
             resetInterface();
             statusEl.textContent =
               "Error: no settings.yaml file found in the selected folder.";
-            e.target.value = ""; // allow re-selecting the same folder
             return;
           }
           var videoFile = videoFiles[0];
@@ -836,7 +858,6 @@
           if (videoFiles.length > 1 || trackingFiles.length > 1) {
             var choice = await chooseFiles(videoFiles, trackingFiles);
             if (!choice) {
-              e.target.value = ""; // allow re-selecting the same folder
               return; // cancelled: keep the current video
             }
             videoFile = choice.videoFile;
@@ -852,21 +873,17 @@
               resetInterface();
               statusEl.textContent =
                 "Error: no valid `video.fps` value in settings.yaml.";
-              e.target.value = "";
               return;
             }
             if (pixel === null) {
               resetInterface();
               statusEl.textContent =
                 "Error: no valid `tracking.pixel_size` value in settings.yaml.";
-              e.target.value = "";
               return;
             }
           }
           // A new video invalidates the whole overlay: drop every box, the
-          // paused frame, and the layer toggles, and forget the overlay file
-          // (the input is emptied below, so picking the same folder again
-          // still fires a change event).
+          // paused frame, and the layer toggles, and forget the overlay file.
           resetInterface();
           pixelSize = pixel === null ? 1 : pixel;
           pixelSizeKnown = pixel !== null;
@@ -890,7 +907,6 @@
           if (trackingFile) {
             indexTsv(trackingFile);
           }
-          e.target.value = ""; // allow re-selecting the same folder
         });
       video.addEventListener("loadedmetadata", fitCanvas);
       video.addEventListener("error", function () {
