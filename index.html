@@ -169,6 +169,67 @@
         padding: 4px 14px;
         margin-left: 8px;
       }
+      /* Button that opens the settings metadata modal */
+      #metadata-button {
+        font: inherit;
+        padding: 4px 14px;
+        border: 1px solid #888;
+        border-radius: 4px;
+        background: #f5f5f5;
+        cursor: pointer;
+      }
+      #metadata-button:hover {
+        background: #e8e8e8;
+      }
+      /* Modal showing the parsed settings.yaml contents */
+      #metadata-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 200;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #metadata-modal-backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.4);
+      }
+      #metadata-modal-box {
+        position: relative;
+        background: #fff;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        padding: 16px 20px;
+        max-width: 560px;
+        width: 90%;
+        max-height: 80vh;
+        display: flex;
+        flex-direction: column;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+        box-sizing: border-box;
+      }
+      #metadata-modal-box h2 {
+        margin-top: 0;
+        font-size: 1.1em;
+      }
+      /* The content scrolls independently; header and close button stay put. */
+      #metadata-content {
+        overflow-y: auto;
+        min-height: 0;
+        font-size: 13px;
+      }
+      #metadata-content ul {
+        margin: 0;
+        padding-left: 1.2em;
+      }
+      #metadata-modal-buttons {
+        margin-top: 14px;
+        text-align: right;
+      }
+      #metadata-modal-buttons button {
+        padding: 4px 14px;
+      }
     </style>
   </head>
   <body>
@@ -181,6 +242,7 @@
          size; all other subfolders are ignored. -->
       <input type="file" id="folder" webkitdirectory directory />
       <span id="folder-label"></span>
+      <button id="metadata-button" type="button" style="display: none">Metadata</button>
     </div>
     <div id="status"></div>
 
@@ -255,6 +317,18 @@
       </div>
     </div>
 
+    <!-- Modal showing the parsed settings.yaml contents from `settings`. -->
+    <div id="metadata-modal" style="display: none">
+      <div id="metadata-modal-backdrop"></div>
+      <div id="metadata-modal-box">
+        <h2>Settings</h2>
+        <div id="metadata-content"></div>
+        <div id="metadata-modal-buttons">
+          <button id="metadata-close" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+
     <script>
       "use strict";
 
@@ -310,6 +384,69 @@
       var fileModalOk = document.getElementById("file-modal-ok");
       var fileModalCancel = document.getElementById("file-modal-cancel");
       var fileModalBackdrop = document.getElementById("file-modal-backdrop");
+      var metadataButton = document.getElementById("metadata-button");
+      var metadataModal = document.getElementById("metadata-modal");
+      var metadataContent = document.getElementById("metadata-content");
+      var metadataClose = document.getElementById("metadata-close");
+      var metadataBackdrop = document.getElementById("metadata-modal-backdrop");
+
+      function formatScalar(v) {
+        if (v === null || v === undefined) return "null";
+        if (typeof v === "boolean") return v ? "true" : "false";
+        return String(v);
+      }
+      // Renders a parsed settings value as nested <ul>/<li> lists with
+      // "key:" labels, mirroring the YAML structure it came from.
+      function metadataList(value) {
+        var ul = document.createElement("ul");
+        if (Array.isArray(value)) {
+          value.forEach(function (item) {
+            var li = document.createElement("li");
+            if (item !== null && typeof item === "object") {
+              li.appendChild(document.createTextNode("- "));
+              li.appendChild(metadataList(item));
+            } else {
+              li.textContent = "- " + formatScalar(item);
+            }
+            ul.appendChild(li);
+          });
+        } else {
+          Object.keys(value).forEach(function (key) {
+            var li = document.createElement("li");
+            var strong = document.createElement("strong");
+            strong.textContent = key + ":";
+            li.appendChild(strong);
+            var item = value[key];
+            if (item !== null && typeof item === "object") {
+              li.appendChild(metadataList(item));
+            } else {
+              li.appendChild(document.createTextNode(" " + formatScalar(item)));
+            }
+            ul.appendChild(li);
+          });
+        }
+        return ul;
+      }
+      function openMetadata() {
+        metadataContent.textContent = "";
+        if (!settings) {
+          metadataContent.textContent = "No settings.yaml loaded yet.";
+        } else {
+          metadataContent.appendChild(metadataList(settings));
+        }
+        metadataModal.style.display = "flex";
+      }
+      function closeMetadata() {
+        metadataModal.style.display = "none";
+      }
+      metadataButton.addEventListener("click", openMetadata);
+      metadataClose.addEventListener("click", closeMetadata);
+      metadataBackdrop.addEventListener("click", closeMetadata);
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && metadataModal.style.display !== "none") {
+          closeMetadata();
+        }
+      });
       // Per-column show/hide toggles, rebuilt whenever a TSV is loaded. Only columns
       // that exist in the file get a checked, enabled checkbox.
       var overlayChk = {};
@@ -677,6 +814,8 @@
         pixelScale = 1;
         pixelScaleWarning = false;
         pixelSizeKnown = false;
+        settings = null;
+        metadataButton.style.display = "none";
         overlayFrame = 0;
         lastBoxes = null;
         panelEl.textContent = "";
@@ -768,34 +907,134 @@
         });
       }
 
-      // Minimal indentation-aware YAML lookup: returns the first scalar value
-      // of `key` inside the top-level `section` block, or null if the section
-      // or key is missing. Only used for settings.yaml's `video.fps` and
-      // `tracking.pixel_size`; all other content is ignored.
-      function yamlSectionValue(text, section, key) {
-        var lines = text.split(/\r?\n/);
-        var inSection = false;
-        var sectionIndent = -1;
-        for (var i = 0; i < lines.length; i++) {
-          var line = lines[i];
-          var trimmed = line.trim();
-          if (!trimmed || trimmed.charAt(0) === "#") continue;
-          var indent = line.length - line.replace(/^ +/, "").length;
-          if (!inSection) {
-            if (trimmed === section + ":") {
-              inSection = true;
-              sectionIndent = indent;
+      // Parsed settings.yaml contents (see parseYaml below); null until a
+      // folder with a settings.yaml has been loaded.
+      var settings = null;
+
+      // Minimum indentation-based YAML parser, just enough for this project's
+      // settings.yaml: maps, block sequences, comments, quoted/unquoted
+      // strings, numbers and booleans. No anchors, references or flow styles.
+      function parseYaml(text) {
+        var lines = [];
+        text.split(/\r?\n/).forEach(function (line) {
+          var indent = line.length - line.replace(/^ */, "").length;
+          // Ignore the rest of a line from an unquoted `#` (a comment) that is
+          // preceded by whitespace or starts the line.
+          var content = line;
+          var inSingle = false;
+          var inDouble = false;
+          for (var c = 0; c < content.length; c++) {
+            var ch = content[c];
+            if (ch === "'" && !inDouble) inSingle = !inSingle;
+            else if (ch === '"' && !inSingle) inDouble = !inDouble;
+            else if (
+              ch === "#" &&
+              !inSingle &&
+              !inDouble &&
+              (c === 0 || content[c - 1] === " " || content[c - 1] === "\t")
+            ) {
+              content = content.slice(0, c);
+              break;
             }
-            continue;
           }
-          if (indent <= sectionIndent) break; // left the section
-          var m = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(trimmed);
-          if (m && m[1] === key) {
-            var value = parseFloat(m[2]);
-            return isFinite(value) && value > 0 ? value : null;
+          content = content.trim();
+          if (!content) return;
+          lines.push({ indent: indent, content: content });
+        });
+
+        function scalar(s) {
+          s = s.trim();
+          if (s === "true") return true;
+          if (s === "false") return false;
+          if (s === "null" || s === "~") return null;
+          if (
+            /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(s) &&
+            s !== "." &&
+            s !== "+" &&
+            s !== "-"
+          ) {
+            return parseFloat(s);
           }
+          if (s.length >= 2) {
+            if (s.charAt(0) === '"' && s.charAt(s.length - 1) === '"')
+              return s.slice(1, -1);
+            if (s.charAt(0) === "'" && s.charAt(s.length - 1) === "'")
+              return s.slice(1, -1);
+          }
+          return s;
         }
-        return null;
+
+        var index = 0;
+
+        function parseMap(indent) {
+          var map = {};
+          while (index < lines.length && lines[index].indent === indent) {
+            var line = lines[index];
+            if (line.content.charAt(0) === "-") break;
+            var m = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(line.content);
+            if (!m) {
+              index++;
+              continue;
+            }
+            var key = m[1];
+            var rest = m[2].trim();
+            index++;
+            map[key] = parseValueAt(indent, rest);
+          }
+          return map;
+        }
+
+        function parseSequence(indent) {
+          var arr = [];
+          while (
+            index < lines.length &&
+            lines[index].indent === indent &&
+            lines[index].content.charAt(0) === "-"
+          ) {
+            var rest = lines[index].content.slice(1).trim();
+            index++;
+            if (rest === "") {
+              if (index < lines.length && lines[index].indent > indent) {
+                arr.push(
+                  lines[index].content.charAt(0) === "-"
+                    ? parseSequence(lines[index].indent)
+                    : parseMap(lines[index].indent),
+                );
+              } else {
+                arr.push(null);
+              }
+            } else {
+              arr.push(scalar(rest));
+            }
+          }
+          return arr;
+        }
+
+        // Parses the value that followed "key:": either an inline scalar or
+        // a block (map/sequence) on the following lines.
+        function parseValueAt(keyIndent, rest) {
+          if (rest !== "") return scalar(rest);
+          if (index < lines.length && lines[index].indent > keyIndent) {
+            return lines[index].content.charAt(0) === "-"
+              ? parseSequence(lines[index].indent)
+              : parseMap(lines[index].indent);
+          }
+          // Block sequence at the same indent as its key (used for
+          // original_size/roi_size/roi_xy in the example settings).
+          if (
+            index < lines.length &&
+            lines[index].indent === keyIndent &&
+            lines[index].content.charAt(0) === "-"
+          ) {
+            return parseSequence(keyIndent);
+          }
+          return null;
+        }
+
+        if (lines.length === 0) return null;
+        return lines[0].content.charAt(0) === "-"
+          ? parseSequence(lines[0].indent)
+          : parseMap(lines[0].indent);
       }
 
       // File inputs do not fire `change` when the same folder is picked again,
@@ -864,18 +1103,19 @@
             trackingFile = choice.trackingFile;
           }
           var settingsText = await settingsFile.text();
-          var fps = yamlSectionValue(settingsText, "video", "fps");
-          var pixel = yamlSectionValue(settingsText, "tracking", "pixel_size");
+          var parsed = parseYaml(settingsText);
+          var fps = parsed.video ? parsed.video.fps : null;
+          var pixel = parsed.tracking ? parsed.tracking.pixel_size : null;
           if (trackingFile) {
             // The fps and pixel size only matter when a tracking file is
             // loaded; without one the defaults (20 fps, 1 µm/px) apply.
-            if (fps === null) {
+            if (typeof fps !== "number" || fps <= 0) {
               resetInterface();
               statusEl.textContent =
                 "Error: no valid `video.fps` value in settings.yaml.";
               return;
             }
-            if (pixel === null) {
+            if (typeof pixel !== "number" || pixel <= 0) {
               resetInterface();
               statusEl.textContent =
                 "Error: no valid `tracking.pixel_size` value in settings.yaml.";
@@ -885,8 +1125,10 @@
           // A new video invalidates the whole overlay: drop every box, the
           // paused frame, and the layer toggles, and forget the overlay file.
           resetInterface();
-          pixelSize = pixel === null ? 1 : pixel;
-          pixelSizeKnown = pixel !== null;
+          settings = parsed;
+          metadataButton.style.display = "";
+          pixelSize = typeof pixel === "number" ? pixel : 1;
+          pixelSizeKnown = typeof pixel === "number";
           if (trackingFile) {
             pixelScale = trackingScale(trackingFile.name);
           }
@@ -896,7 +1138,7 @@
           controlsEl.style.display = "flex"; // the controls row reveals the player
           stageArea.style.display = "flex"; // no black placeholder before a video is chosen
           fixPlayButtonWidth(); // measure with the controls visible (offsetWidth)
-          tsvFps = fps === null ? 20 : fps;
+          tsvFps = typeof fps === "number" && fps > 0 ? fps : 20;
           playing = true;
           video.playbackRate = currentSpeed();
           video.play().catch(function () {});
