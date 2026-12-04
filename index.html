@@ -775,7 +775,7 @@
         if (tsvTotalFrames) {
           text += ` | ${tsvTotalBoxes} boxes across ${tsvTotalFrames} frames`;
         }
-        text += ` | coords x${fac.toFixed(3)} (1/${pixelSize}) | speed ${currentSpeed().toFixed(
+        text += ` | coords x${fac.toFixed(3)} (1/${pixelSize.toFixed(2)}) | speed ${currentSpeed().toFixed(
           2,
         )}x | zoom ${view.zoom.toFixed(2)}x`;
         if (tsvTotalFrames) {
@@ -1070,11 +1070,18 @@
           for (var i = 0; i < e.target.files.length; i++) {
             var f = e.target.files[i];
             // webkitRelativePath includes the selected folder itself, e.g.
-            // "myfolder/video/movie.mp4", so match on path segments.
+            // "myfolder/video/movie.mp4", so match on path segments. Only
+            // .mp4 files count as video, and .tsv/.tsv.gz as tracking files.
             var segments = f.webkitRelativePath.split("/");
-            if (segments.indexOf("video") !== -1) {
+            if (
+              segments.indexOf("video") !== -1 &&
+              /\.mp4$/i.test(f.name)
+            ) {
               videoFiles.push(f);
-            } else if (segments.indexOf("tracking") !== -1) {
+            } else if (
+              segments.indexOf("tracking") !== -1 &&
+              /\.tsv(\.gz)?$/i.test(f.name)
+            ) {
               trackingFiles.push(f);
             } else if (f.name === "settings.yaml" && !settingsFile) {
               settingsFile = f;
@@ -1092,6 +1099,18 @@
               "Error: no settings.yaml file found in the selected folder.";
             return;
           }
+          // When several tracking files exist, prefer "tracking_linked*"
+          // names for the pre-selection (and the modal order):
+          // "tracking_linked_with_features" first, then "tracking_linked",
+          // then everything else; the first of any precedence group wins.
+          function trackingPriority(name) {
+            if (name.indexOf("tracking_linked_with_features") === 0) return 0;
+            if (name.indexOf("tracking_linked") === 0) return 1;
+            return 2;
+          }
+          trackingFiles.sort(function (a, b) {
+            return trackingPriority(a.name) - trackingPriority(b.name);
+          });
           var videoFile = videoFiles[0];
           var trackingFile = trackingFiles.length > 0 ? trackingFiles[0] : null;
           if (videoFiles.length > 1 || trackingFiles.length > 1) {
