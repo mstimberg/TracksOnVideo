@@ -550,6 +550,23 @@
         ctx.strokeStyle = color;
         ctx.lineWidth = 2 / s;
       }
+      // Rotation angle for drawing an ellipse. With an angle_convention in
+      // settings.yaml the angle is unambiguous: negate it when positive means
+      // counterclockwise, add π/2 when zero points up (vertical) instead of
+      // right (horizontal). Without a convention the value is ambiguous and
+      // the "flipped" checkbox resolves it.
+      function ellipseAngle(angle) {
+        var conv = settings && settings.angle_convention;
+        if (conv) {
+          return (
+            angle * (conv.positive === "counterclockwise" ? -1 : 1) +
+            (conv.zero === "vertical" ? Math.PI / 2 : 0)
+          );
+        }
+        return ellipseFlippedChk && ellipseFlippedChk.checked
+          ? -angle
+          : angle + Math.PI / 2;
+      }
       function drawEllipse(ctx, b, corr) {
         if (
           b.angle === undefined ||
@@ -566,9 +583,7 @@
           ((b.y + b.y1) / 2) * corr,
           (b.len / 2) * corr,
           (b.hgt / 2) * corr,
-          ellipseFlippedChk && ellipseFlippedChk.checked
-            ? -b.angle
-            : b.angle + Math.PI / 2,
+          ellipseAngle(b.angle),
           0,
           2 * Math.PI,
         );
@@ -1951,6 +1966,7 @@
       function buildLayerCheckboxes(col) {
         panelEl.textContent = "";
         overlayChk = {};
+        ellipseFlippedChk = null;
         var title = document.createElement("div");
         title.textContent = "Overlay features";
         panelEl.appendChild(title);
@@ -2006,8 +2022,11 @@
           panelEl.appendChild(document.createElement("br"));
           overlayChk[def.key] = cb;
           // The ellipse angle can be flipped (mirrored) via an extra checkbox,
-          // indented to visually group it with the ellipse feature above.
-          if (def.key === "ellipse") {
+          // indented to visually group it with the ellipse feature above. Only
+          // shown when settings.yaml has no angle_convention; with a
+          // convention the angle is unambiguous (see ellipseAngle) and no
+          // checkbox is offered.
+          if (def.key === "ellipse" && !(settings && settings.angle_convention)) {
             var flipCb = document.createElement("input");
             flipCb.type = "checkbox";
             // Checked unless the settings.yaml has a top-level `inference`
