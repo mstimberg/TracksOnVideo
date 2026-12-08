@@ -808,11 +808,11 @@
       // returns the interface to its initial state. Used when a folder
       // selection fails so the previous video does not keep playing.
       function resetInterface() {
+        cancelVideoDraw();
         if (video.src) URL.revokeObjectURL(video.src);
         video.removeAttribute("src");
         video.load();
         playing = false;
-        rVfcArmed = false;
         frameIndex.clear();
         frameCache.clear();
         pendingReads.clear();
@@ -1176,7 +1176,6 @@
           playing = true;
           video.playbackRate = currentSpeed();
           video.play().catch(function () {});
-          rVfcArmed = false; // the previous media's callback (if any) is gone
           requestDraw(); // start the draw loop
           btnPlay.textContent = "Pause";
           statusEl.textContent = "Video: " + videoFile.name + " (loading...)";
@@ -1299,6 +1298,7 @@
       }
 
       function setPlaying(on) {
+        var wasPlaying = playing;
         playing = on;
         if (on) {
           video.playbackRate = currentSpeed();
@@ -1306,7 +1306,18 @@
           requestDraw(); // start the draw loop
         } else {
           video.pause();
-          rVfcArmed = false; // no callback is pending anymore; the loop stops
+          cancelVideoDraw();
+          if (wasPlaying) {
+            // Snap the paused video and its overlay to the same frame, even if
+            // playback advanced since the last video-frame callback.
+            var lastFrame = isFinite(video.duration)
+              ? Math.max(0, Math.ceil(video.duration * tsvFps) - 1)
+              : Infinity;
+            overlayFrame = Math.min(currentFrame(), lastFrame);
+            lastBoxes = null;
+            video.currentTime = overlayFrame / tsvFps;
+            requestDraw();
+          }
         }
         btnPlay.textContent = on ? "Pause" : "Play";
         updateStatus();
@@ -2062,11 +2073,17 @@
       // re-register a second rVFC callback (they are one-shot, so pending
       // callbacks multiply and the same frame gets drawn many times, which
       // is what made cache misses blink).
-      var rVfcArmed = false;
+      var rVfcId = null;
+      function cancelVideoDraw() {
+        if (rVfcId !== null) {
+          video.cancelVideoFrameCallback(rVfcId);
+          rVfcId = null;
+        }
+      }
       function requestDraw() {
         if (drawRequested) return;
         drawRequested = true;
-        if (playing && video.requestVideoFrameCallback && rVfcArmed) {
+        if (playing && video.requestVideoFrameCallback && rVfcId !== null) {
           drawRequested = false; // the armed rVFC draw will repaint
           return;
         }
@@ -2075,7 +2092,6 @@
 
       function draw() {
         drawRequested = false;
-        rVfcArmed = false; // the armed callback (if any) is firing now
         if (video.readyState >= 2 && canvas.width > 0) {
           // While paused, show the exact frame we stepped/searched to. This keeps
           // the overlay stable during seeks, where video.currentTime can jitter.
@@ -2147,10 +2163,12 @@
         // When paused, stop and wait for the next requestDraw().
         if (playing) {
           if (video.requestVideoFrameCallback) {
-            rVfcArmed = true;
-            video.requestVideoFrameCallback(draw);
+            rVfcId = video.requestVideoFrameCallback(function () {
+              rVfcId = null;
+              draw();
+            });
           } else {
-            requestAnimationFrame(draw); // fallback for browsers without it
+            requestDraw(); // fallback for browsers without it
           }
         }
       }
