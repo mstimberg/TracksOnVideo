@@ -1574,6 +1574,46 @@
         };
       }
 
+      // Sorts a TSV buffer's data lines by frame number, so the indexer's
+      // assumption (the lines of each frame are contiguous) always holds for
+      // in-memory files. The sort is stable, so boxes within one frame keep
+      // their original order. The header line and any non-data lines (which
+      // the indexer ignores anyway) are left untouched; files already ordered
+      // by frame come out unchanged. Only in-memory files are sorted this way
+      // — big disk-seeked files keep relying on the file's own ordering.
+      function sortTsvByFrame(buf) {
+        var text = new TextDecoder("utf-8").decode(buf);
+        // Detect the line ending from the raw text: after the split below the
+        // \r is consumed and impossible to see, but indexTsv relies on the
+        // real endings (it checks the header line for "\r").
+        var eol = text.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+        var lines = text.split(/\r?\n/);
+        var first = 0;
+        while (first < lines.length && lines[first] === "") first++;
+        if (first >= lines.length) return buf; // no header: nothing to sort
+        var header = lines[first];
+        var col = resolveColumns(header);
+        var headerLines = lines.slice(0, first + 1);
+        var dataLines = [];
+        var tailLines = [];
+        for (var i = first + 1; i < lines.length; i++) {
+          var t = lines[i].split("\t");
+          var frame = t.length > col.frame ? parseInt(t[col.frame], 10) : NaN;
+          if (!isFinite(frame)) tailLines.push(lines[i]);
+          else dataLines.push({ line: lines[i], frame: frame });
+        }
+        dataLines.sort(function (a, b) {
+          return a.frame - b.frame;
+        });
+        var sorted = headerLines.concat(
+          dataLines.map(function (d) {
+            return d.line;
+          }),
+          tailLines,
+        );
+        return new TextEncoder().encode(sorted.join(eol));
+      }
+
       // Returns a File-like wrapper when the file is loaded into memory
       // (gzipped at any size, plain files up to INMEM_MAX_SIZE), or null when
       // the file is seeked on disk instead (big plain files). Throws when a
@@ -1609,7 +1649,7 @@
             buf.set(chunks[i], off);
             off += chunks[i].byteLength;
           }
-          return inMemoryWrapper(file.name, buf);
+          return inMemoryWrapper(file.name, sortTsvByFrame(buf));
         }
 
         // Plain file: load it fully into memory only when it is small; big
@@ -1617,7 +1657,7 @@
         if (file.size > INMEM_MAX_SIZE) return null;
         return inMemoryWrapper(
           file.name,
-          new Uint8Array(await file.arrayBuffer()),
+          sortTsvByFrame(new Uint8Array(await file.arrayBuffer())),
         );
       }
 
@@ -1698,7 +1738,9 @@
 
           // The indexer assumes the lines of each frame are contiguous, which
           // holds for files ordered by frame number (equal or ascending
-          // frames). Files sorted by another column, e.g. by id, repeat frames
+          // frames). In-memory files are already sorted by frame (see
+          // sortTsvByFrame); this check is a safety net for big disk-seeked
+          // files sorted by another column, e.g. by id, which repeat frames
           // later in the file: the frame number drops below frames already
           // seen. Indexing that would silently corrupt the overlay, so abort
           // with a clear error instead (and drop the partial index so no
