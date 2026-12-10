@@ -1503,52 +1503,24 @@
         return col;
       }
 
-      // Gzipped TSVs cannot be seeked (there are no byte offsets into the
-      // compressed stream), so they are decompressed fully into memory and
+      // Files that are read entirely anyway are loaded fully into memory and
       // wrapped in a thin File-like object (name/size/slice/stream) that the
-      // index pass and the on-demand reads use exactly like a regular file.
-      // The decompressed size is capped to avoid out-of-memory errors; larger
-      // files are rejected with an error.
-      var GZIP_MAX_DECOMPRESSED = 128 * 1024 * 1024; // 128 MiB
+      // index pass and the on-demand reads use exactly like a regular file:
+      // gzipped TSVs (they cannot be seeked — there are no byte offsets into
+      // the compressed stream, so they are decompressed fully at any size)
+      // and plain TSVs up to INMEM_MAX_SIZE. Larger plain files keep the
+      // disk-based path: the index is built from a stream and frame slices
+      // are read on demand via file.slice. The in-memory size is capped to
+      // avoid out-of-memory errors; larger files are rejected with an error.
+      var INMEM_MAX_SIZE = 128 * 1024 * 1024; // 128 MiB
 
-      // Returns a File-like wrapper for the decompressed content when the file
-      // is gzipped (detected via its magic bytes), or null for any other file.
-      // Throws when the decompressed size would exceed GZIP_MAX_DECOMPRESSED.
-      async function maybeDecompressGzip(file) {
-        var head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
-        if (head.length < 2 || head[0] !== 0x1f || head[1] !== 0x8b) return null;
-
-        var chunks = [];
-        var total = 0;
-        var reader = file
-          .stream()
-          .pipeThrough(new DecompressionStream("gzip"))
-          .getReader();
-        for (;;) {
-          var res = await reader.read();
-          if (res.done) break;
-          chunks.push(res.value);
-          total += res.value.byteLength;
-          if (total > GZIP_MAX_DECOMPRESSED) {
-            await reader.cancel();
-            throw new Error(
-              "decompresses to more than " +
-                Math.round(GZIP_MAX_DECOMPRESSED / 1024 / 1024) +
-                " MB, which exceeds the supported limit",
-            );
-          }
-        }
-        var buf = new Uint8Array(total);
-        var off = 0;
-        for (var i = 0; i < chunks.length; i++) {
-          buf.set(chunks[i], off);
-          off += chunks[i].byteLength;
-        }
+      // Wraps an in-memory Uint8Array in a thin File-like object.
+      function inMemoryWrapper(name, buf) {
         return {
-          name: file.name,
-          size: total,
+          name: name,
+          size: buf.length,
           // The on-demand reads only ever slice small ranges out of the
-          // decompressed content; each slice is copied out of the buffer.
+          // in-memory content; each slice is copied out of the buffer.
           slice: function (start, end) {
             return {
               arrayBuffer: function () {
@@ -1571,6 +1543,53 @@
             });
           },
         };
+      }
+
+      // Returns a File-like wrapper when the file is loaded into memory
+      // (gzipped at any size, plain files up to INMEM_MAX_SIZE), or null when
+      // the file is seeked on disk instead (big plain files). Throws when a
+      // gzipped file's decompressed size would exceed INMEM_MAX_SIZE.
+      async function maybeLoadInMemory(file) {
+        var head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+        var isGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+
+        if (isGzip) {
+          var chunks = [];
+          var total = 0;
+          var reader = file
+            .stream()
+            .pipeThrough(new DecompressionStream("gzip"))
+            .getReader();
+          for (;;) {
+            var res = await reader.read();
+            if (res.done) break;
+            chunks.push(res.value);
+            total += res.value.byteLength;
+            if (total > INMEM_MAX_SIZE) {
+              await reader.cancel();
+              throw new Error(
+                "decompresses to more than " +
+                  Math.round(INMEM_MAX_SIZE / 1024 / 1024) +
+                  " MB, which exceeds the supported limit",
+              );
+            }
+          }
+          var buf = new Uint8Array(total);
+          var off = 0;
+          for (var i = 0; i < chunks.length; i++) {
+            buf.set(chunks[i], off);
+            off += chunks[i].byteLength;
+          }
+          return inMemoryWrapper(file.name, buf);
+        }
+
+        // Plain file: load it fully into memory only when it is small; big
+        // files keep the disk-based seeking path.
+        if (file.size > INMEM_MAX_SIZE) return null;
+        return inMemoryWrapper(
+          file.name,
+          new Uint8Array(await file.arrayBuffer()),
+        );
       }
 
       // Phase 1: stream the file and build the byte-offset index without ever
@@ -1603,15 +1622,16 @@
         var reader;
         var size = file.size;
         try {
-          // Gzipped files cannot be seeked, so decompress them fully into
-          // memory first and index the decompressed content through a thin
-          // File-like wrapper (see maybeDecompressGzip).
-          var source = await maybeDecompressGzip(file);
+          // Files that are read entirely anyway (gzipped at any size, small
+          // plain files) are loaded into memory first and indexed through a
+          // thin File-like wrapper (see maybeLoadInMemory); big plain files
+          // return null here and are seeked on disk as before.
+          var source = await maybeLoadInMemory(file);
           if (gen !== tsvGen) return; // a newer file replaced this one
           if (source) {
             tsvFile = source;
             size = source.size;
-            statusEl.textContent = "Decompressing " + file.name + "...";
+            statusEl.textContent = "Loading " + file.name + " into memory...";
           }
           reader = source
             ? source.stream().getReader()
