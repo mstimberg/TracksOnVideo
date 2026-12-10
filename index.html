@@ -40,6 +40,9 @@
         font-size: 13px;
         color: #444;
       }
+      #status.error {
+        color: #c00;
+      }
       #stage-area {
         display: flex;
         align-items: flex-start;
@@ -376,6 +379,12 @@
       // with a tracking file is loaded.
       var tsvFps = 20;
       var statusEl = document.getElementById("status");
+      // Shows a message in the status bar; isError marks it in red. Any
+      // message clears a previous error marking.
+      function setStatus(text, isError) {
+        statusEl.textContent = text;
+        statusEl.classList.toggle("error", !!isError);
+      }
       var panelEl = document.getElementById("layer-panel");
       var stageArea = document.getElementById("stage-area");
       var fileModal = document.getElementById("file-modal");
@@ -724,6 +733,10 @@
       // Totals over the whole TSV, computed by the index pass.
       var tsvTotalBoxes = 0;
       var tsvTotalFrames = 0;
+      // Pending TSV error message shown in the status bar; updateStatus()
+      // keeps showing it instead of the usual summary until the next file
+      // load, so events like loadedmetadata/resize can't wipe it away.
+      var tsvError = null;
       // Lines of context parsed after a requested frame's own lines: 60 frames
       // forward. The upcoming frames' boxes are cached too, so playing forward
       // mostly hits the cache.
@@ -782,6 +795,13 @@
       window.addEventListener("resize", fixPlayButtonWidth);
 
       function updateStatus() {
+        // A TSV load error outranks the regular status summary: keep showing
+        // it (loadedmetadata/resize/zoom would otherwise overwrite it right
+        // after the index pass reported it).
+        if (tsvError) {
+          setStatus(tsvError, true);
+          return;
+        }
         if (!video.videoWidth || !video.videoHeight) return; // no playable video yet
         var fac = appliedFactor();
         var text = `Video: ${video.videoWidth}x${video.videoHeight} | on-screen scale ${(
@@ -800,7 +820,7 @@
           text +=
             " | WARNING: tracking filename contains neither `1_um` nor `<pixel_size>_um`; assuming values are in pixels";
         }
-        statusEl.textContent = text;
+        setStatus(text);
       }
 
       // ----- Video loading (streamed via blob URL, not loaded fully into memory) -----
@@ -825,6 +845,7 @@
         tsvCol = null;
         tsvTotalBoxes = 0;
         tsvTotalFrames = 0;
+        tsvError = null;
         pixelSize = 1;
         pixelScale = 1;
         pixelScaleWarning = false;
@@ -1104,14 +1125,18 @@
           }
           if (videoFiles.length === 0) {
             resetInterface();
-            statusEl.textContent =
-              "Error: no video file found in the selected folder (expected a `video` subfolder).";
+            setStatus(
+              "Error: no video file found in the selected folder (expected a `video` subfolder).",
+              true,
+            );
             return;
           }
           if (!settingsFile) {
             resetInterface();
-            statusEl.textContent =
-              "Error: no settings.yaml file found in the selected folder.";
+            setStatus(
+              "Error: no settings.yaml file found in the selected folder.",
+              true,
+            );
             return;
           }
           // When several tracking files exist, prefer "tracking_linked*"
@@ -1145,14 +1170,18 @@
             // loaded; without one the defaults (20 fps, 1 µm/px) apply.
             if (typeof fps !== "number" || fps <= 0) {
               resetInterface();
-              statusEl.textContent =
-                "Error: no valid `video.fps` value in settings.yaml.";
+              setStatus(
+                "Error: no valid `video.fps` value in settings.yaml.",
+                true,
+              );
               return;
             }
             if (typeof pixel !== "number" || pixel <= 0) {
               resetInterface();
-              statusEl.textContent =
-                "Error: no valid `tracking.pixel_size` value in settings.yaml.";
+              setStatus(
+                "Error: no valid `tracking.pixel_size` value in settings.yaml.",
+                true,
+              );
               return;
             }
           }
@@ -1178,14 +1207,14 @@
           video.play().catch(function () {});
           requestDraw(); // start the draw loop
           btnPlay.textContent = "Pause";
-          statusEl.textContent = "Video: " + videoFile.name + " (loading...)";
+          setStatus("Video: " + videoFile.name + " (loading...)");
           if (trackingFile) {
             indexTsv(trackingFile);
           }
         });
       video.addEventListener("loadedmetadata", fitCanvas);
       video.addEventListener("error", function () {
-        statusEl.textContent = "Error loading video: " + video.error;
+        setStatus("Error loading video: " + video.error, true);
       });
 
       // ----- Zoom / pan -----
@@ -1600,6 +1629,7 @@
       // the parsing step, so the index always matches what parsing produces.
       async function indexTsv(file) {
         var gen = ++tsvGen;
+        tsvError = null;
         frameIndex.clear();
         frameCache.clear();
         pendingReads.clear();
@@ -1631,14 +1661,16 @@
           if (source) {
             tsvFile = source;
             size = source.size;
-            statusEl.textContent = "Loading " + file.name + " into memory...";
+            setStatus("Loading " + file.name + " into memory...");
           }
           reader = source
             ? source.stream().getReader()
             : file.stream().getReader();
         } catch (err) {
-          if (gen === tsvGen)
-            statusEl.textContent = "Error reading " + file.name + ": " + err;
+          if (gen === tsvGen) {
+            tsvError = "Error reading " + file.name + ": " + err;
+            setStatus(tsvError, true);
+          }
           return;
         }
 
@@ -1663,6 +1695,21 @@
           // net for malformed values.
           var frame = parseInt(t[col.frame], 10);
           if (!isFinite(frame)) return;
+
+          // The indexer assumes the lines of each frame are contiguous, which
+          // holds for files ordered by frame number (equal or ascending
+          // frames). Files sorted by another column, e.g. by id, repeat frames
+          // later in the file: the frame number drops below frames already
+          // seen. Indexing that would silently corrupt the overlay, so abort
+          // with a clear error instead (and drop the partial index so no
+          // garbage is drawn before the user reloads a valid file).
+          if (frame < tsvMaxFrame) {
+            frameIndex.clear();
+            frameCache.clear();
+            pendingReads.clear();
+            tsvCol = null;
+            throw new Error("lines are not sorted by frame; re-sort and reload");
+          }
 
           var y0 = parseFloat(t[col.y0]);
           var x0 = parseFloat(t[col.x0]);
@@ -1715,9 +1762,10 @@
               pos += line.length + 1;
             }
             if (gen !== tsvGen) return; // a newer file replaced this one
-            statusEl.textContent =
+            setStatus(
               "Indexing " + file.name + "... " +
-              Math.round((bytesRead / size) * 100) + "%";
+              Math.round((bytesRead / size) * 100) + "%",
+            );
             // Yield so the UI stays responsive while the index is built
             await new Promise(function (resolve) {
               setTimeout(resolve, 0);
@@ -1748,8 +1796,10 @@
           buildLayerCheckboxes(col);
           updateStatus();
         } catch (err) {
-          if (gen === tsvGen)
-            statusEl.textContent = "Error reading " + file.name + ": " + err;
+          if (gen === tsvGen) {
+            tsvError = "Error reading " + file.name + ": " + err;
+            setStatus(tsvError, true);
+          }
         }
       }
 
